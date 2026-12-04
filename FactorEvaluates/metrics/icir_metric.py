@@ -15,7 +15,8 @@ from ..context import EvalContext
 from ..field_doc import FieldDoc
 from ..metric_result import MetricResult
 from ..param_spec import HORIZON_PARAM, ParamSpec
-from ..matrix_utils import expanding_icir
+from ..matrix_utils import expanding_icir, hac_fields
+from .ic_metric import HAC_FIELD_DOCS
 
 
 class ICIRMetric(BaseMetric):
@@ -36,6 +37,7 @@ class ICIRMetric(BaseMetric):
             FieldDoc("ic_std", "预测力", "IC标准差", "日度 RankIC 标准差"),
             FieldDoc("n_days", "样本", "有效天数", "RankIC 非空的交易日数"),
             FieldDoc("horizon", "参数", "持有期 N", "远期收益的持有交易日数"),
+            *HAC_FIELD_DOCS,
         )
 
     def compute(self, ctx: EvalContext, params: Mapping[str, Any]) -> MetricResult:
@@ -53,6 +55,7 @@ class ICIRMetric(BaseMetric):
                 "ic_std": summary["std"],
                 "n_days": summary["n_days"],
                 "horizon": ctx.horizon,
+                **hac_fields(daily.to_numpy(dtype=np.float64), int(ctx.horizon)),
             },
             series={"icir": pd.Series(expanding, index=daily.index, dtype="float64")},
         )
@@ -84,6 +87,7 @@ class PearsonICIRMetric(BaseMetric):
             FieldDoc("ic_std", "预测力", "IC标准差", "日度 Pearson IC 标准差"),
             FieldDoc("n_days", "样本", "有效天数", "IC 非空的交易日数"),
             FieldDoc("horizon", "参数", "持有期 N", "远期收益的持有交易日数"),
+            *HAC_FIELD_DOCS,
         )
 
     def compute(self, ctx: EvalContext, params: Mapping[str, Any]) -> MetricResult:
@@ -101,6 +105,7 @@ class PearsonICIRMetric(BaseMetric):
                 "ic_std": summary["std"],
                 "n_days": summary["n_days"],
                 "horizon": ctx.horizon,
+                **hac_fields(daily.to_numpy(dtype=np.float64), int(ctx.horizon)),
             },
             series={"ic_ir": pd.Series(expanding, index=daily.index, dtype="float64")},
         )
@@ -130,6 +135,7 @@ class NonlinearICIRMetric(BaseMetric):
             FieldDoc("icir", "预测力", "非线性IC IR", "全样本 mean(nonlinear_ic)/std"),
             FieldDoc("n_days", "样本", "有效天数", "非线性 IC 非空的交易日数"),
             FieldDoc("horizon", "参数", "持有期 N", "远期收益的持有交易日数"),
+            *HAC_FIELD_DOCS,
         )
 
     def compute(self, ctx: EvalContext, params: Mapping[str, Any]) -> MetricResult:
@@ -149,6 +155,7 @@ class NonlinearICIRMetric(BaseMetric):
                 "ic_std": summary["std"],
                 "n_days": summary["n_days"],
                 "horizon": ctx.horizon,
+                **hac_fields(daily.to_numpy(dtype=np.float64), int(ctx.horizon)),
             },
             series={"nonlinear_ic_ir": series},
         )
@@ -178,6 +185,7 @@ class RankICIRMetric(BaseMetric):
             FieldDoc("icir", "预测力", "RankIC IR", "expanding mean(RankIC)/std 的样本末值"),
             FieldDoc("n_days", "样本", "有效天数", "RankIC 非空的交易日数"),
             FieldDoc("horizon", "参数", "持有期 N", "远期收益的持有交易日数"),
+            *HAC_FIELD_DOCS,
         )
 
     def compute(self, ctx: EvalContext, params: Mapping[str, Any]) -> MetricResult:
@@ -196,6 +204,7 @@ class RankICIRMetric(BaseMetric):
                 "ic_std": summary["std"],
                 "n_days": summary["n_days"],
                 "horizon": ctx.horizon,
+                **hac_fields(daily.to_numpy(dtype=np.float64), int(ctx.horizon)),
             },
             series={"rank_ic_ir": series},
         )

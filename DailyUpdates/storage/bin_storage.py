@@ -163,6 +163,18 @@ def _iso_date(value: object) -> str:
     return pd.Timestamp(text).strftime("%Y-%m-%d")
 
 
+def _normalize_codes(values: pd.Series) -> pd.Series:
+    """同一代码只规范化一次。长表里重复的是股票×日期，不是新的代码。"""
+    text = values.astype(str)
+    lookup = {raw: normalize_symbol(raw) for raw in pd.unique(text)}
+    return text.map(lookup)
+
+
+def _normalize_dates(values: pd.Series) -> pd.Series:
+    """向量化成 YYYY-MM-DD。无法解析的日期变成缺失，由调用方丢掉。"""
+    return pd.to_datetime(values, errors="coerce").dt.strftime("%Y-%m-%d")
+
+
 def normalize_symbol(symbol: str) -> str:
     """Unify to DB style: ``000001.SZ`` / ``sz000001`` -> ``SZ000001``."""
     text = str(symbol).strip().upper()
@@ -520,12 +532,13 @@ class BinStorage:
         additions: List[Tuple[str, str]] = []
         known = {col.symbol for col in self.read_columns()}
         work = frame.loc[:, ["ts_code", "trade_date"]].copy()
-        work["ts_code"] = work["ts_code"].map(lambda x: normalize_symbol(str(x)))
-        work["trade_date"] = work["trade_date"].map(_iso_date)
-        for symbol, group in work.groupby("ts_code", sort=False):
-            if symbol in known:
-                continue
-            additions.append((str(symbol), str(group["trade_date"].min())))
+        work["ts_code"] = _normalize_codes(work["ts_code"])
+        work["trade_date"] = _normalize_dates(work["trade_date"])
+        work = work.dropna(subset=["trade_date"])
+        missing = work.loc[~work["ts_code"].isin(known)]
+        if not missing.empty:
+            first = missing.groupby("ts_code", sort=False)["trade_date"].min()
+            additions.extend((str(symbol), str(day)) for symbol, day in first.items())
         if additions:
             self._append_columns(additions)
         return self.read_instruments()
@@ -1061,8 +1074,8 @@ class BinStorage:
             raise ValueError(f"因子数据必须包含字段: {sorted(required)}")
 
         frame = data.loc[:, list(required)].copy()
-        frame["ts_code"] = frame["ts_code"].map(lambda x: normalize_symbol(str(x)))
-        frame["trade_date"] = frame["trade_date"].map(_iso_date)
+        frame["ts_code"] = _normalize_codes(frame["ts_code"])
+        frame["trade_date"] = _normalize_dates(frame["trade_date"])
         frame["factor_value"] = pd.to_numeric(frame["factor_value"], errors="coerce")
         frame = frame.dropna(subset=["ts_code", "trade_date"])
         if frame.empty:

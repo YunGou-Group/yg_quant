@@ -13,6 +13,7 @@ import importlib
 import logging
 import os
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import timedelta
@@ -76,6 +77,8 @@ class FactorUpdater:
         )
         self._market_projection_dir = projection_dir
         self._market_projection: Optional[MarketProjectionReader] = None
+        self._market_windows: Dict[tuple, pd.DataFrame] = {}
+        self._market_window_lock = threading.Lock()
         self.max_workers = max_workers
         self.rebuild = _env_flag("YG_QUANT_FACTOR_REBUILD") if rebuild is None else bool(rebuild)
         self._rebuild_scope: Optional[set] = None
@@ -174,12 +177,44 @@ class FactorUpdater:
                 + "; ".join(mismatches)
             )
 
+    def _factor_lookback(self, factor: BaseFactor) -> int:
+        return int(
+            getattr(factor, "lookback_days", _FACTOR_LOOKBACK_DAYS) or _FACTOR_LOOKBACK_DAYS
+        )
+
     def _lookback_days(self, factors: Sequence[BaseFactor]) -> int:
-        values = [
-            int(getattr(factor, "lookback_days", _FACTOR_LOOKBACK_DAYS) or _FACTOR_LOOKBACK_DAYS)
-            for factor in factors
-        ]
+        values = [self._factor_lookback(factor) for factor in factors]
         return max(values) if values else _FACTOR_LOOKBACK_DAYS
+
+    def _market_for_factor(
+        self,
+        market_data: pd.DataFrame,
+        factor: BaseFactor,
+        start: Optional[str],
+        end_date: Optional[str],
+    ) -> pd.DataFrame:
+        """计算只看该因子的输出区间加它自己的回看。整批读取仍用最长回看。"""
+        if market_data.empty or not start:
+            return market_data
+        window_start = (
+            pd.Timestamp(start) - timedelta(days=self._factor_lookback(factor))
+        ).strftime("%Y-%m-%d")
+        end = pd.Timestamp(end_date).strftime("%Y-%m-%d") if end_date else ""
+        key = (window_start, end)
+        cached = self._market_windows.get(key)
+        if cached is not None:
+            return cached
+        with self._market_window_lock:
+            cached = self._market_windows.get(key)
+            if cached is not None:
+                return cached
+            dates = market_data["trade_date"]
+            mask = dates >= window_start
+            if end:
+                mask = mask & (dates <= end)
+            sliced = market_data if bool(mask.all()) else market_data.loc[mask]
+            self._market_windows[key] = sliced
+            return sliced
 
     def _select_factors(self, names: Optional[Sequence[str]]) -> List[BaseFactor]:
         if not names:
@@ -363,7 +398,10 @@ class FactorUpdater:
                 }
 
         started = time.time()
-        result = factor.calculate(market_data, start_date=start)
+        result = factor.calculate(
+            self._market_for_factor(market_data, factor, start, end_date),
+            start_date=start,
+        )
         if end_date and not result.empty:
             keep = pd.to_datetime(result["trade_date"]) <= pd.Timestamp(end_date)
             result = result.loc[keep]
@@ -415,9 +453,17 @@ class FactorUpdater:
         }
 
     def _update_factor(
-        self, factor: BaseFactor, market_data: pd.DataFrame, end_date: Optional[str]
+        self,
+        factor: BaseFactor,
+        market_data: pd.DataFrame,
+        end_date: Optional[str],
+        *,
+        align_axis: bool = True,
     ) -> Dict:
-        return self._persist_factor(self._calculate_factor(factor, market_data, end_date))
+        return self._persist_factor(
+            self._calculate_factor(factor, market_data, end_date),
+            align_axis=align_axis,
+        )
 
     def _prepare_incremental_axis(
         self,
@@ -425,7 +471,7 @@ class FactorUpdater:
         factors: Sequence[BaseFactor],
         end_date: Optional[str],
     ) -> None:
-        """日频增量先把日历/instruments 对齐一次，避免 6 个因子同时抢轴锁、各写一遍 all.txt。"""
+        """整批写入前把 instruments 对齐一次。之后每个因子 align_axis=False，不再逐行重扫。"""
         starts = [
             self._factor_output_start(factor.get_name(), end_date) for factor in factors
         ]
@@ -518,8 +564,11 @@ class FactorUpdater:
                 ),
             )
         results: List[Dict] = []
-        for wave in waves:
-            self._run_factor_batch(wave, market_data, end_date, results)
+        try:
+            for wave in waves:
+                self._run_factor_batch(wave, market_data, end_date, results)
+        finally:
+            self._market_windows.clear()
         return results
 
     def _run_factor_batch(
@@ -540,12 +589,17 @@ class FactorUpdater:
 
         # 全量重建：串行，算一个写一个并释放，避免多因子结果叠加占满内存
         if full_rebuild:
+            self._prepare_incremental_axis(market_data, full_rebuild, end_date)
             self.logger.info(
                 "全量重建因子 %s 个：串行计算，每因子写完即释放",
                 len(full_rebuild),
             )
             for factor in tqdm(full_rebuild, desc="全量重建因子"):
-                results.append(self._update_factor(factor, market_data, end_date))
+                results.append(
+                    self._update_factor(
+                        factor, market_data, end_date, align_axis=False
+                    )
+                )
                 gc.collect()
 
         # 日频增量：计算并行吃 CPU，写入单独排队，避免 6×32 路同时 open 5500 个 bin

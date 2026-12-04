@@ -83,22 +83,69 @@ def to_wide(frame: pd.DataFrame, field: str) -> pd.DataFrame:
         return wide
 
 
+def _event_timestamps(values: pd.Series) -> pd.Series:
+    """公告日、报告期统一成时间戳。8 位数字按 YYYYMMDD 解析。"""
+    if pd.api.types.is_numeric_dtype(values):
+        text = pd.to_numeric(values, errors="coerce").astype("Int64").astype(str)
+        return pd.to_datetime(text, format="%Y%m%d", errors="coerce")
+    return pd.to_datetime(values, errors="coerce")
+
+
 def events_to_wide(
     events: pd.DataFrame, index: pd.Index, columns: pd.Index
 ) -> pd.DataFrame:
-    """公告事件按 ann_date 前向填充到交易日日历。"""
-    empty = pd.DataFrame(np.nan, index=index, columns=columns, dtype=np.float64)
+    """公告的下一交易日才可见，再前向填充。
+
+    有 end_date 时，同一可见日的多份报表留下较晚的报告期；
+    之后披露的更早报告期不覆盖已经可见的更新报告。
+    没有 end_date 时，同一可见日按 update_flag 留最后一条。
+    """
+    out_index = pd.Index(index)
+    empty = pd.DataFrame(np.nan, index=out_index, columns=columns, dtype=np.float64)
     if events is None or events.empty:
         return empty
     piece = events.dropna(subset=["value"]).copy()
     if piece.empty:
         return empty
-    piece["ann_date"] = pd.to_datetime(piece["ann_date"]).dt.strftime("%Y-%m-%d")
-    piece = piece.drop_duplicates(["ts_code", "ann_date"], keep="last")
-    announced = piece.pivot(index="ann_date", columns="ts_code", values="value")
-    calendar = pd.Index(index.astype(str))
-    combined = calendar.union(announced.index).sort_values()
-    wide = announced.reindex(combined).ffill().reindex(calendar)
+    calendar = pd.Index(pd.to_datetime(out_index).strftime("%Y-%m-%d"))
+    cal_ts = pd.to_datetime(calendar)
+    ann = _event_timestamps(piece["ann_date"])
+    pos = np.full(len(piece), len(calendar), dtype=np.int64)
+    known = ann.notna().to_numpy()
+    if known.any():
+        pos[known] = cal_ts.searchsorted(ann.to_numpy()[known], side="right")
+    keep = pos < len(calendar)
+    piece = piece.iloc[np.flatnonzero(keep)].copy()
+    if piece.empty:
+        return empty
+    piece["visible"] = calendar.to_numpy()[pos[keep]]
+    if "end_date" in piece.columns:
+        piece["end_date"] = _event_timestamps(piece["end_date"])
+        piece = piece.dropna(subset=["end_date"])
+        if piece.empty:
+            return empty
+        sort_cols = ["ts_code", "end_date", "visible"]
+        if "update_flag" in piece.columns:
+            sort_cols.append("update_flag")
+        piece = piece.sort_values(sort_cols, kind="mergesort")
+        piece = piece.drop_duplicates(["ts_code", "end_date", "visible"], keep="last")
+        piece = piece.sort_values(["ts_code", "visible", "end_date"], kind="mergesort")
+        piece = piece.reset_index(drop=True)
+        end_ord = piece["end_date"].astype("int64")
+        running = end_ord.groupby(piece["ts_code"], sort=False).cummax()
+        piece = piece.loc[end_ord.eq(running)].copy()
+        piece = piece.drop_duplicates(["ts_code", "visible"], keep="last")
+    else:
+        sort_cols = ["ts_code", "visible"]
+        if "update_flag" in piece.columns:
+            sort_cols.append("update_flag")
+        piece = piece.sort_values(sort_cols, kind="mergesort")
+        piece = piece.drop_duplicates(["ts_code", "visible"], keep="last")
+    if piece.empty:
+        return empty
+    announced = piece.pivot(index="visible", columns="ts_code", values="value")
+    wide = announced.reindex(calendar).ffill()
+    wide.index = out_index
     return wide.reindex(columns=columns).astype(np.float64)
 
 

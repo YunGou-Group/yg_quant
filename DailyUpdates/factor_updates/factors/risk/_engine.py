@@ -13,7 +13,7 @@
 - 盈利、成长里的分析师预期项视为缺失，权重重归一。
 - 优先股账面按 0。长期债务用「非流动负债/负债合计 × 产权比率」近似。
 - 银行、保险的营收增长记缺失（保险不用已赚保费替代）。
-- 行业缺失填充用申万一级当前成分，不是聚宽一级的历史成分。
+- 行业缺失填充用申万 2021 的历史成分（in_date / out_date），与评估面板同一套。
 """
 
 from __future__ import annotations
@@ -123,8 +123,8 @@ def scale_percent_ratio(series: pd.Series) -> pd.Series:
 
 
 def annual_regression_growth(fin: pd.DataFrame, field: str) -> pd.DataFrame:
-    """年报序列的聚宽增长斜率。返回 ts_code, ann_date, value。"""
-    empty = pd.DataFrame(columns=["ts_code", "ann_date", "value"])
+    """年报序列的聚宽增长斜率。返回 ts_code, ann_date, end_date, value。"""
+    empty = pd.DataFrame(columns=["ts_code", "ann_date", "end_date", "value"])
     if fin is None or fin.empty or field not in fin.columns:
         return empty
     work = fin[["ts_code", "ann_date", "end_date", field]].copy()
@@ -137,7 +137,7 @@ def annual_regression_growth(fin: pd.DataFrame, field: str) -> pd.DataFrame:
         return empty
     work = work.sort_values(["ts_code", "end_date", "ann_date"])
     work = work.drop_duplicates(["ts_code", "end_date"], keep="last")
-    rows: List[Tuple[str, pd.Timestamp, float]] = []
+    rows: List[Tuple[str, pd.Timestamp, pd.Timestamp, float]] = []
     for code, grp in work.groupby("ts_code", sort=False):
         end = grp["end_date"].to_numpy()
         ann = grp["ann_date"].to_numpy()
@@ -149,16 +149,15 @@ def annual_regression_growth(fin: pd.DataFrame, field: str) -> pd.DataFrame:
                 continue
             growth = _slope_ratio(val[idx[-5:]])
             if np.isfinite(growth):
-                rows.append((str(code), pd.Timestamp(ann[i]), float(growth)))
+                rows.append((str(code), pd.Timestamp(ann[i]), pd.Timestamp(end[i]), float(growth)))
     if not rows:
         return empty
-    out = pd.DataFrame(rows, columns=["ts_code", "ann_date", "value"])
-    return out.drop_duplicates(["ts_code", "ann_date"], keep="last")
+    return pd.DataFrame(rows, columns=["ts_code", "ann_date", "end_date", "value"])
 
 
 def ttm_from_ytd(fin: pd.DataFrame, field: str) -> pd.DataFrame:
     """累计流量转 TTM：年报即当年，季报 = 本期累计 + 上年年报 - 上年同期累计。"""
-    empty = pd.DataFrame(columns=["ts_code", "ann_date", "value"])
+    empty = pd.DataFrame(columns=["ts_code", "ann_date", "end_date", "value"])
     if fin is None or fin.empty or field not in fin.columns:
         return empty
     work = fin[["ts_code", "ann_date", "end_date", field]].copy()
@@ -170,7 +169,7 @@ def ttm_from_ytd(fin: pd.DataFrame, field: str) -> pd.DataFrame:
         return empty
     work = work.sort_values(["ts_code", "end_date", "ann_date"])
     work = work.drop_duplicates(["ts_code", "end_date"], keep="last")
-    rows: List[Tuple[str, pd.Timestamp, float]] = []
+    rows: List[Tuple[str, pd.Timestamp, pd.Timestamp, float]] = []
     for code, grp in work.groupby("ts_code", sort=False):
         by_period = {}
         for end, ann, value in zip(
@@ -181,13 +180,14 @@ def ttm_from_ytd(fin: pd.DataFrame, field: str) -> pd.DataFrame:
             stamp = pd.Timestamp(end)
             by_period[(int(stamp.year), int(stamp.month))] = (
                 pd.Timestamp(ann),
+                stamp,
                 float(value),
             )
-        for (year, month), (ann, ytd) in by_period.items():
+        for (year, month), (ann, stamp, ytd) in by_period.items():
             if not np.isfinite(ytd):
                 continue
             if month == 12:
-                rows.append((str(code), ann, ytd))
+                rows.append((str(code), ann, stamp, ytd))
                 continue
             annual = by_period.get((year - 1, 12))
             prev = by_period.get((year - 1, month))
@@ -195,11 +195,10 @@ def ttm_from_ytd(fin: pd.DataFrame, field: str) -> pd.DataFrame:
                 continue
             if annual[0] > ann or prev[0] > ann:
                 continue
-            rows.append((str(code), ann, ytd + annual[1] - prev[1]))
+            rows.append((str(code), ann, stamp, ytd + annual[2] - prev[2]))
     if not rows:
         return empty
-    out = pd.DataFrame(rows, columns=["ts_code", "ann_date", "value"])
-    return out.drop_duplicates(["ts_code", "ann_date"], keep="last")
+    return pd.DataFrame(rows, columns=["ts_code", "ann_date", "end_date", "value"])
 
 
 def _events_to_wide(
@@ -302,13 +301,18 @@ def _residualize(y: np.ndarray, regressors: Sequence[np.ndarray], cap: np.ndarra
 
 
 def _industry_fill(
-    values: np.ndarray, log_size: np.ndarray, groups: Dict[str, np.ndarray]
+    values: np.ndarray,
+    log_size: np.ndarray,
+    groups_by_day: Sequence[Dict[str, np.ndarray]],
 ) -> np.ndarray:
-    """行业内对对数市值回归，填充缺失的风格值。"""
-    if not groups:
+    """行业内对对数市值回归，填充缺失的风格值。分组按交易日变化。"""
+    if not groups_by_day:
         return values
     out = np.array(values, dtype=np.float64, copy=True)
     for t in range(out.shape[0]):
+        groups = groups_by_day[t] if t < len(groups_by_day) else {}
+        if not groups:
+            continue
         y = out[t]
         x = log_size[t]
         if not np.isfinite(y).any():
@@ -574,6 +578,7 @@ class StyleEngine:
         self._load_reference = load_reference
         self._list_dates = list_dates
         self._industries = industries
+        self._industry_panel: Optional[pd.DataFrame] = None
         self._sector_names = sector_names
         self._cache: Dict[str, pd.DataFrame] = {}
         self._pit: Dict[str, pd.DataFrame] = {}
@@ -861,10 +866,10 @@ class StyleEngine:
         return np.where(too_new, np.nan, values)
 
     def _fill(self, values: np.ndarray) -> np.ndarray:
-        groups = self._industry_groups()
-        if not groups:
+        groups_by_day = self._industry_groups_by_day(values.shape[0])
+        if not any(groups_by_day):
             return values
-        return _industry_fill(values, self._size(), groups)
+        return _industry_fill(values, self._size(), groups_by_day)
 
     def _financial_frame(self) -> pd.DataFrame:
         if self._fin_loaded:
@@ -900,7 +905,12 @@ class StyleEngine:
         if fin.empty or field not in fin.columns:
             wide = pd.DataFrame(np.nan, index=template.index, columns=template.columns)
         else:
-            events = fin[["ts_code", "ann_date", field]].rename(columns={field: "value"})
+            cols = ["ts_code", "ann_date", field]
+            if "end_date" in fin.columns:
+                cols.insert(2, "end_date")
+            if "update_flag" in fin.columns:
+                cols.append("update_flag")
+            events = fin[cols].rename(columns={field: "value"})
             events = events.dropna(subset=["value"])
             wide = _events_to_wide(events, template.index, template.columns)
         with self._memo_lock:
@@ -928,7 +938,11 @@ class StyleEngine:
         if self._ref_loaded:
             return
         self._ref_loaded = True
-        if self._list_dates is not None or self._industries is not None or not self._load_reference:
+        if not self._load_reference:
+            return
+        need_basic = self._list_dates is None or self._sector_names is None
+        need_industry = self._industries is None and self._industry_panel is None
+        if not need_basic and not need_industry:
             return
         db_path = _resolve_db_path()
         if not db_path:
@@ -936,20 +950,28 @@ class StyleEngine:
         from DailyUpdates.storage.sqlite_storage import SQLiteStorage
 
         storage = SQLiteStorage(db_path)
-        basic = storage.read_stock_basic()
-        if basic is not None and not basic.empty and "symbol" in basic.columns:
-            self._list_dates = basic.set_index("symbol")["list_date"]
-            if "industry" in basic.columns:
-                self._sector_names = basic.set_index("symbol")["industry"]
+        if need_basic:
+            basic = storage.read_stock_basic()
+            if basic is not None and not basic.empty and "symbol" in basic.columns:
+                indexed = basic.set_index("symbol")
+                if self._list_dates is None:
+                    self._list_dates = indexed["list_date"]
+                if self._sector_names is None and "industry" in indexed.columns:
+                    self._sector_names = indexed["industry"]
+        if need_industry:
+            self._industry_panel = self._load_industry_panel(storage)
+
+    def _load_industry_panel(self, storage) -> pd.DataFrame:
+        """申万一级历史成分，与评估用的 in_date/out_date 面板相同。"""
+        from FactorEvaluates.industry_panel import load_l1_code_panel
+
+        template = self._template()
         try:
-            members = storage.read_industry_members(level="l1", is_new="Y")
+            panel, _labels = load_l1_code_panel(storage, template.index, template.columns)
         except Exception:
-            logger.warning("读取申万一级行业失败，跳过风格缺失填充", exc_info=True)
-            members = pd.DataFrame()
-        if members is not None and not members.empty and "symbol" in members.columns:
-            self._industries = members.drop_duplicates("symbol", keep="last").set_index("symbol")[
-                "industry_code"
-            ]
+            logger.warning("读取申万一级历史成分失败，跳过风格缺失填充", exc_info=True)
+            return pd.DataFrame()
+        return panel
 
     def _list_date_array(self) -> Optional[pd.Series]:
         self._ensure_reference()
@@ -970,18 +992,39 @@ class StyleEngine:
         aligned = self._sector_names.reindex(template.columns)
         return [("" if pd.isna(value) else str(value)) for value in aligned.tolist()]
 
-    def _industry_groups(self) -> Dict[str, np.ndarray]:
-        self._ensure_reference()
-        if self._industries is None:
-            return {}
-        template = self._template()
-        aligned = self._industries.reindex(template.columns)
+    @staticmethod
+    def _groups_from_codes(codes: Sequence[object]) -> Dict[str, np.ndarray]:
         groups: Dict[str, List[int]] = {}
-        for pos, value in enumerate(aligned.tolist()):
-            if pd.isna(value) or str(value).strip() == "":
+        for pos, value in enumerate(codes):
+            if value is None or pd.isna(value):
                 continue
-            groups.setdefault(str(value), []).append(pos)
+            text = str(value).strip()
+            if text == "" or text.lower() == "nan":
+                continue
+            groups.setdefault(text, []).append(pos)
         return {code: np.asarray(idx, dtype=np.int64) for code, idx in groups.items()}
+
+    def _industry_groups_by_day(self, n_dates: int) -> List[Dict[str, np.ndarray]]:
+        """外部传入的 industries 整段复用；读库时按交易日取历史成分。"""
+        self._ensure_reference()
+        n_dates = int(n_dates)
+        if self._industries is not None:
+            template = self._template()
+            aligned = self._industries.reindex(template.columns)
+            static = self._groups_from_codes(aligned.tolist())
+            return [static for _ in range(n_dates)]
+        panel = self._industry_panel
+        if panel is None or panel.empty:
+            return [{} for _ in range(n_dates)]
+        template = self._template()
+        aligned = panel.reindex(index=template.index, columns=template.columns)
+        rows = aligned.to_numpy()
+        groups_by_day = [
+            self._groups_from_codes(rows[t].tolist()) for t in range(min(n_dates, len(rows)))
+        ]
+        while len(groups_by_day) < n_dates:
+            groups_by_day.append({})
+        return groups_by_day
 
 
 def get_prepared_engine(

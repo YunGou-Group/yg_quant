@@ -23,6 +23,20 @@ def test_normalize_symbol():
     assert normalize_symbol("SH600000") == "SH600000"
 
 
+def test_dotted_code_and_timestamp_land_on_axis(tmp_path):
+    store = _store(tmp_path)
+    data = _frame(
+        [
+            ("000001.SZ", pd.Timestamp("2020-01-02"), 1.5),
+            ("600000.SH", pd.Timestamp("2020-01-03"), 2.5),
+        ]
+    )
+    assert store.upsert_factor_data("f", data) == 2
+    panel = store.read_factor_panel("f")
+    assert panel.loc["2020-01-02", "SZ000001"] == pytest.approx(1.5)
+    assert panel.loc["2020-01-03", "SH600000"] == pytest.approx(2.5)
+
+
 def test_roundtrip_wide_panel(tmp_path):
     store = _store(tmp_path)
     data = _frame(

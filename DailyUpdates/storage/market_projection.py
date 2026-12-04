@@ -135,6 +135,20 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _unlink_lock(path: Path) -> None:
+    """Windows 上另一线程正在读锁文件时，删除会暂时被拒绝。"""
+    for attempt in range(50):
+        try:
+            path.unlink()
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if attempt == 49:
+                raise
+            time.sleep(0.05)
+
+
 def _column_lines(columns: Sequence[Column]) -> List[str]:
     return [f"{col.slot}\t{col.symbol}\t{col.list_date}" for col in columns]
 
@@ -237,10 +251,7 @@ class MarketProjectionWriter:
                 except (OSError, ValueError):
                     owner = -1
                 if not _pid_alive(owner):
-                    try:
-                        self.lock_path.unlink()
-                    except FileNotFoundError:
-                        pass
+                    _unlink_lock(self.lock_path)
                     continue
                 if time.monotonic() >= deadline:
                     raise ProjectionError(f"行情投影写锁超时: {self.lock_path}")
@@ -249,10 +260,7 @@ class MarketProjectionWriter:
             self._cleanup_abandoned_temps()
             yield
         finally:
-            try:
-                self.lock_path.unlink()
-            except FileNotFoundError:
-                pass
+            _unlink_lock(self.lock_path)
 
     def _available_fields(self, fields: Optional[Sequence[str]]) -> List[str]:
         available = set(self.storage.get_market_fields())
@@ -598,6 +606,30 @@ class MarketProjectionWriter:
                 raise
 
     @staticmethod
+    def _delist_changes_published_rows(
+        old: Mapping[int, str],
+        new: Mapping[int, str],
+        n_columns: int,
+        last_day: str,
+    ) -> bool:
+        """退市标记只有落到已发布日期上，才会改变旧行的宽度。"""
+        old_map = {slot: day for slot, day in old.items() if slot < n_columns}
+        new_map = {slot: day for slot, day in new.items() if slot < n_columns}
+        for slot in set(old_map) | set(new_map):
+            before = old_map.get(slot)
+            after = new_map.get(slot)
+            if before == after:
+                continue
+            if before is None or after is None:
+                bound = before or after
+                if bound <= last_day:
+                    return True
+                continue
+            if min(before, after) <= last_day:
+                return True
+        return False
+
+    @staticmethod
     def _read_epoch_axes(
         epoch_dir: Path, manifest: Mapping
     ) -> Tuple[List[str], List[Column], Dict[int, str]]:
@@ -662,14 +694,10 @@ class MarketProjectionWriter:
                         _locked=True,
                     )
                 fresh_columns, fresh_delist = self._stock_axis(connection)
-                if (
-                    fresh_columns[: len(columns)] != columns
-                    or {
-                        slot: day
-                        for slot, day in fresh_delist.items()
-                        if slot < len(columns)
-                    }
-                    != delist
+                if fresh_columns[: len(columns)] != columns or (
+                    self._delist_changes_published_rows(
+                        delist, fresh_delist, len(columns), calendar[-1]
+                    )
                 ):
                     connection.rollback()
                     return self.rebuild(

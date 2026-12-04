@@ -128,6 +128,34 @@ def test_projection_excludes_index_but_loader_keeps_index_path(projected):
     assert index.loc["2024-01-03"] == 3010.0
 
 
+def test_data_end_rolls_delist_mark_without_rebuilding(projected):
+    db, root, writer, before = projected
+    db.upsert_market_data(
+        pd.DataFrame(
+            [
+                {
+                    "ts_code": "SZ000001",
+                    "trade_date": "2024-01-04",
+                    "open": 22.0,
+                    "close": 22.5,
+                    "vol": 210.0,
+                    "amount": 2100.0,
+                    "adj_factor": 1.5,
+                }
+            ]
+        )
+    )
+    after = writer.publish(chunk_days=1)
+    assert after["epoch"] == before["epoch"]
+    assert after["commit"] != before["commit"]
+    reader = MarketProjectionReader(str(root), sidecar_storage=db)
+    panel = reader.read_panel("open")
+    assert panel.loc["2024-01-03", "SZ000001"] == 20.0
+    assert panel.loc["2024-01-04", "SZ000001"] == 22.0
+    assert panel.loc["2024-01-02", "SH600000"] == 10.0
+    _assert_panel_matches_sqlite(db, reader)
+
+
 def test_tail_append_keeps_epoch_and_switches_commit(projected):
     db, root, writer, before = projected
     db.upsert_market_data(
@@ -246,6 +274,27 @@ def test_historical_correction_builds_new_epoch(projected):
         .loc["2024-01-02", "SH600000"]
         == 88.0
     )
+
+
+def test_later_index_bar_does_not_stale_stock_projection(projected):
+    db, root, _writer, manifest = projected
+    db.upsert_market_data(
+        pd.DataFrame(
+            [
+                {
+                    "ts_code": "index_SH000300",
+                    "trade_date": "2024-01-05",
+                    "open": 3020.0,
+                    "close": 3030.0,
+                }
+            ]
+        )
+    )
+    assert db.get_latest_market_date() == "2024-01-05"
+    assert db.get_latest_stock_market_date() == manifest["source_stock_max_date"]
+    assert db.list_projection_changes(after_seq=manifest["source_change_seq"]) == []
+    reader = MarketProjectionReader(str(root), sidecar_storage=db)
+    assert reader.latest_date() == manifest["max_date"]
 
 
 def test_reader_rejects_unpublished_sqlite_change(projected):
@@ -446,6 +495,287 @@ def test_stock_axis_change_triggers_new_epoch(projected):
     assert after["epoch"] != before["epoch"]
     reader = MarketProjectionReader(str(root), sidecar_storage=db)
     assert "SZ300001" in reader.read_panel("open").columns
+
+
+def _assert_panel_matches_sqlite(db, reader, fields=("open", "close")):
+    """投影按股票代码对齐 SQLite，防止轴变长或重排后价格串列。"""
+    got = reader.read_market_data(list(fields), ordered=True)
+    want = db.read_market_data(fields=list(fields), ordered=True, adjust="none")
+    pd.testing.assert_frame_equal(
+        got.reset_index(drop=True),
+        want.reset_index(drop=True),
+        check_dtype=False,
+    )
+
+
+def test_name_only_stock_basic_keeps_projection(projected):
+    db, root, writer, before = projected
+    db.upsert_stock_basic(
+        pd.DataFrame(
+            {
+                "ts_code": ["600000.SH"],
+                "name": ["Renamed"],
+                "list_date": ["20200101"],
+                "list_status": ["L"],
+            }
+        )
+    )
+    MarketProjectionReader(str(root), sidecar_storage=db)
+    after = writer.publish()
+    assert (after["epoch"], after["commit"]) == (before["epoch"], before["commit"])
+
+
+def test_same_listing_dates_in_another_format_do_not_stale(projected):
+    db, root, writer, before = projected
+    db.upsert_stock_basic(
+        pd.DataFrame(
+            {
+                "ts_code": ["600000.SH", "000001.SZ"],
+                "name": ["A", "B"],
+                "list_date": ["2020-01-01", "2024-01-03"],
+                "delist_date": [None, "2024-01-04"],
+                "list_status": ["L", "D"],
+            }
+        )
+    )
+    assert db.list_projection_changes(after_seq=before["source_change_seq"]) == []
+    MarketProjectionReader(str(root), sidecar_storage=db)
+    after = writer.publish()
+    assert (after["epoch"], after["commit"]) == (before["epoch"], before["commit"])
+
+
+def test_tail_append_does_not_shift_existing_symbols(projected):
+    db, root, writer, before = projected
+    db.upsert_market_data(
+        pd.DataFrame(
+            [
+                {
+                    "ts_code": "SH600000",
+                    "trade_date": "2024-01-04",
+                    "open": 12.0,
+                    "close": 12.5,
+                    "vol": 102.0,
+                    "amount": 1002.0,
+                    "adj_factor": 2.0,
+                }
+            ]
+        )
+    )
+    after = writer.publish(chunk_days=1)
+    assert after["epoch"] == before["epoch"]
+    writer.validate()
+    reader = MarketProjectionReader(str(root), sidecar_storage=db)
+    panel = reader.read_panel("open")
+    assert list(panel.columns) == ["SH600000", "SZ000001"]
+    assert panel.loc["2024-01-02", "SH600000"] == 10.0
+    assert panel.loc["2024-01-03", "SZ000001"] == 20.0
+    assert panel.loc["2024-01-04", "SH600000"] == 12.0
+    assert np.isnan(panel.loc["2024-01-04", "SZ000001"])
+    _assert_panel_matches_sqlite(db, reader)
+
+
+def test_new_symbol_appended_at_axis_end_keeps_old_slots(projected):
+    db, root, writer, _before = projected
+    db.upsert_market_data(
+        pd.DataFrame(
+            [
+                {
+                    "ts_code": "SZ300001",
+                    "trade_date": "2024-01-04",
+                    "open": 30.0,
+                    "close": 31.0,
+                    "vol": 300.0,
+                    "amount": 3000.0,
+                    "adj_factor": 1.0,
+                }
+            ]
+        )
+    )
+    after = writer.publish(chunk_days=1)
+    writer.validate()
+    reader = MarketProjectionReader(str(root), sidecar_storage=db)
+    panel = reader.read_panel("open")
+    assert list(panel.columns) == ["SH600000", "SZ000001", "SZ300001"]
+    assert panel.loc["2024-01-02", "SH600000"] == 10.0
+    assert panel.loc["2024-01-03", "SZ000001"] == 20.0
+    assert np.isnan(panel.loc["2024-01-02", "SZ300001"])
+    assert panel.loc["2024-01-04", "SZ300001"] == 30.0
+    assert after["n_columns"] == 3
+    _assert_panel_matches_sqlite(db, reader)
+
+
+def test_backdated_listing_rebuilds_without_shifting_prices(projected):
+    db, root, writer, before = projected
+    db.upsert_stock_basic(
+        pd.DataFrame(
+            {
+                "ts_code": ["300001.SZ"],
+                "name": ["C"],
+                "list_date": ["20200101"],
+                "list_status": ["L"],
+            }
+        )
+    )
+    db.upsert_market_data(
+        pd.DataFrame(
+            [
+                {
+                    "ts_code": "SZ300001",
+                    "trade_date": "2024-01-04",
+                    "open": 30.0,
+                    "close": 31.0,
+                    "vol": 300.0,
+                    "amount": 3000.0,
+                    "adj_factor": 1.0,
+                }
+            ]
+        )
+    )
+    after = writer.publish(chunk_days=1)
+    assert after["epoch"] != before["epoch"]
+    writer.validate()
+    reader = MarketProjectionReader(str(root), sidecar_storage=db)
+    panel = reader.read_panel("open")
+    assert panel.columns.get_loc("SZ300001") < panel.columns.get_loc("SZ000001")
+    assert panel.loc["2024-01-02", "SH600000"] == 10.0
+    assert panel.loc["2024-01-03", "SZ000001"] == 20.0
+    assert panel.loc["2024-01-04", "SZ300001"] == 30.0
+    _assert_panel_matches_sqlite(db, reader)
+
+
+def test_list_date_reorder_keeps_prices_on_symbols(projected):
+    db, root, writer, before = projected
+    db.upsert_stock_basic(
+        pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "name": ["B"],
+                "list_date": ["20190101"],
+                "delist_date": ["20240104"],
+                "list_status": ["D"],
+            }
+        )
+    )
+    after = writer.publish(chunk_days=1)
+    assert after["epoch"] != before["epoch"]
+    writer.validate()
+    reader = MarketProjectionReader(str(root), sidecar_storage=db)
+    panel = reader.read_panel("open")
+    assert list(panel.columns) == ["SZ000001", "SH600000"]
+    assert panel.loc["2024-01-02", "SH600000"] == 10.0
+    assert panel.loc["2024-01-03", "SZ000001"] == 20.0
+    _assert_panel_matches_sqlite(db, reader)
+
+
+def test_delist_hides_later_day_without_clipping_last_bar(projected):
+    db, root, writer, before = projected
+    db.upsert_stock_basic(
+        pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "name": ["B"],
+                "list_date": ["20240103"],
+                "delist_date": ["20240103"],
+                "list_status": ["D"],
+            }
+        )
+    )
+    db.upsert_market_data(
+        pd.DataFrame(
+            [
+                {
+                    "ts_code": "SH600000",
+                    "trade_date": "2024-01-04",
+                    "open": 12.0,
+                    "close": 12.5,
+                    "vol": 102.0,
+                    "amount": 1002.0,
+                    "adj_factor": 2.0,
+                }
+            ]
+        )
+    )
+    after = writer.publish(chunk_days=1)
+    assert after["epoch"] != before["epoch"]
+    writer.validate()
+    reader = MarketProjectionReader(str(root), sidecar_storage=db)
+    panel = reader.read_panel("open")
+    assert panel.loc["2024-01-03", "SZ000001"] == 20.0
+    assert np.isnan(panel.loc["2024-01-04", "SZ000001"])
+    assert panel.loc["2024-01-04", "SH600000"] == 12.0
+    _assert_panel_matches_sqlite(db, reader)
+
+
+def test_correction_and_tail_in_one_write_both_land(projected):
+    db, root, writer, before = projected
+    db.upsert_market_data(
+        pd.DataFrame(
+            [
+                {
+                    "ts_code": "SH600000",
+                    "trade_date": "2024-01-02",
+                    "close": 77.0,
+                },
+                {
+                    "ts_code": "SH600000",
+                    "trade_date": "2024-01-04",
+                    "open": 14.0,
+                    "close": 14.5,
+                    "vol": 104.0,
+                    "amount": 1004.0,
+                    "adj_factor": 2.0,
+                },
+            ]
+        )
+    )
+    after = writer.publish(chunk_days=1)
+    assert after["epoch"] != before["epoch"]
+    writer.validate()
+    reader = MarketProjectionReader(str(root), sidecar_storage=db)
+    close = reader.read_panel("close")
+    assert close.loc["2024-01-02", "SH600000"] == 77.0
+    assert close.loc["2024-01-03", "SZ000001"] == 21.0
+    assert close.loc["2024-01-04", "SH600000"] == 14.5
+    _assert_panel_matches_sqlite(db, reader)
+
+
+def test_mixed_index_and_stock_tail_ignores_index_date(projected):
+    db, root, writer, before = projected
+    db.upsert_market_data(
+        pd.DataFrame(
+            [
+                {
+                    "ts_code": "SH600000",
+                    "trade_date": "2024-01-04",
+                    "open": 12.0,
+                    "close": 12.5,
+                    "vol": 102.0,
+                    "amount": 1002.0,
+                    "adj_factor": 2.0,
+                },
+                {
+                    "ts_code": "index_SH000300",
+                    "trade_date": "2024-01-06",
+                    "open": 3060.0,
+                    "close": 3070.0,
+                },
+            ]
+        )
+    )
+    pending = db.list_projection_changes(after_seq=before["source_change_seq"])
+    assert len(pending) == 1
+    assert pending[0]["min_date"] == "2024-01-04"
+    assert pending[0]["max_date"] == "2024-01-04"
+    assert pending[0]["axis_dirty"] is False
+    after = writer.publish(chunk_days=1)
+    writer.validate()
+    reader = MarketProjectionReader(str(root), sidecar_storage=db)
+    panel = reader.read_panel("close")
+    assert "index_SH000300" not in panel.columns
+    assert panel.loc["2024-01-04", "SH600000"] == 12.5
+    assert "2024-01-06" not in panel.index
+    assert after["max_date"] == "2024-01-04"
+    _assert_panel_matches_sqlite(db, reader)
 
 
 def test_replace_stock_basic_marks_axis_dirty_and_rebuilds(projected):

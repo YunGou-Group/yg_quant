@@ -12,7 +12,18 @@ from ..context import BatchEvalContext, EvalContext
 from ..field_doc import FieldDoc
 from ..metric_result import MetricResult
 from ..param_spec import HORIZON_PARAM, UNIVERSE_PARAM, ParamSpec
-from ..matrix_utils import pearson_pairwise, rank_ic_pairwise, summarize_daily
+from ..matrix_utils import hac_fields, pearson_pairwise, rank_ic_pairwise, summarize_daily
+
+HAC_FIELD_DOCS = (
+    FieldDoc(
+        "hac_se",
+        "预测力",
+        "Newey-West标准误",
+        "重叠持有期下均值的 HAC 标准误，Bartlett 滞后为持有期减 1",
+    ),
+    FieldDoc("hac_t", "预测力", "Newey-West t值", "均值 / HAC 标准误，用于判断均值是否显著"),
+    FieldDoc("hac_lags", "参数", "HAC滞后", "Bartlett 核滞后阶数，等于持有期减 1"),
+)
 
 MIN_OBS_PARAM = ParamSpec(
     name="min_obs",
@@ -43,6 +54,7 @@ class ICMetric(BaseMetric):
             FieldDoc("positive_ratio", "稳定性", "IC正值比例", "区间内 Pearson IC>0 的交易日占比"),
             FieldDoc("n_days", "样本", "有效天数", "IC 非空的交易日数"),
             FieldDoc("horizon", "参数", "持有期 N", "远期收益的持有交易日数"),
+            *HAC_FIELD_DOCS,
         )
 
     def compute_matrix(self, batch_ctx: BatchEvalContext, params: Mapping[str, Any]) -> Dict[str, Any]:
@@ -68,6 +80,7 @@ class ICMetric(BaseMetric):
                 "positive_ratio": summary["positive_ratio"],
                 "n_days": summary["n_days"],
                 "horizon": ctx.horizon,
+                **hac_fields(series.to_numpy(dtype=float), int(ctx.horizon)),
             },
             series={"daily_ic": series, "cumsum": series.cumsum()},
         )
@@ -96,6 +109,7 @@ class RankICMetric(BaseMetric):
             ),
             FieldDoc("n_days", "样本", "有效天数", "RankIC 非空的交易日数"),
             FieldDoc("horizon", "参数", "持有期 N", "远期收益的持有交易日数"),
+            *HAC_FIELD_DOCS,
         )
 
     def compute_matrix(self, batch_ctx: BatchEvalContext, params: Mapping[str, Any]) -> Dict[str, Any]:
@@ -121,6 +135,7 @@ class RankICMetric(BaseMetric):
                 "positive_ratio": summary["positive_ratio"],
                 "n_days": summary["n_days"],
                 "horizon": ctx.horizon,
+                **hac_fields(series.to_numpy(dtype=float), int(ctx.horizon)),
             },
             series={"daily_rank_ic": series, "cumsum": series.cumsum()},
         )

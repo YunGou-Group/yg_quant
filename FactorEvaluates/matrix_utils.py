@@ -620,6 +620,43 @@ def expanding_icir(daily: np.ndarray) -> np.ndarray:
     return out
 
 
+def newey_west_mean_se(values: np.ndarray, lags: int) -> float:
+    """IC 均值的 Bartlett Newey-West 标准误。滞后为 0 时等于样本标准差 / sqrt(n)。"""
+    x = np.asarray(values, dtype=np.float64)
+    x = x[np.isfinite(x)]
+    n = int(x.size)
+    if n < 2:
+        return float("nan")
+    centered = x - float(np.mean(x))
+    gamma0 = float(np.dot(centered, centered) / n)
+    if not np.isfinite(gamma0) or gamma0 <= 0:
+        return float("nan")
+    lag = max(0, min(int(lags), n - 1))
+    long_run = gamma0
+    for j in range(1, lag + 1):
+        gamma = float(np.dot(centered[j:], centered[:-j]) / n)
+        weight = 1.0 - j / (lag + 1.0)
+        long_run += 2.0 * weight * gamma
+    if not np.isfinite(long_run) or long_run < 0:
+        long_run = gamma0
+    sample_std = float(np.sqrt(np.dot(centered, centered) / (n - 1)))
+    scale = float(np.sqrt(long_run / gamma0))
+    return sample_std * scale / float(np.sqrt(n))
+
+
+def hac_fields(values: np.ndarray, horizon: int) -> Dict[str, float]:
+    """持有期重叠时的显著性：滞后 = horizon - 1，t = 均值 / HAC 标准误。"""
+    x = np.asarray(values, dtype=np.float64)
+    x = x[np.isfinite(x)]
+    lags = max(0, int(horizon) - 1)
+    if x.size == 0:
+        return {"hac_se": float("nan"), "hac_t": float("nan"), "hac_lags": float(lags)}
+    mean = float(np.mean(x))
+    se = newey_west_mean_se(x, lags)
+    t_stat = float(mean / se) if np.isfinite(se) and se > 0 and np.isfinite(mean) else float("nan")
+    return {"hac_se": se, "hac_t": t_stat, "hac_lags": float(lags)}
+
+
 def summarize_daily(series: pd.Series) -> Dict[str, float]:
     clean = pd.to_numeric(series, errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
     n = int(len(clean))
