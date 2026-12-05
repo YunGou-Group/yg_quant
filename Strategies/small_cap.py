@@ -19,7 +19,7 @@ from StrategyEngine.context import DayContext
 from StrategyEngine.holdings import TargetHoldings
 from StrategyEngine.allocators import Allocator, EqualWeight
 from StrategyEngine.strategy import Strategy, cli_field, n_field
-from Strategies.rebalance_schedule import week_end_asofs
+from Strategies.rebalance_schedule import week_ended
 
 logger = logging.getLogger("Strategies")
 
@@ -206,7 +206,7 @@ class SmallCapStrategy(Strategy):
 
     def score(self, ctx: DayContext) -> Optional[TargetHoldings]:
         self._ensure(ctx)
-        if ctx.asof not in self._rebalance:
+        if not week_ended(ctx.asof, ctx.execute_on):
             if not self._held:
                 return None
             return TargetHoldings(ctx.asof, ctx.execute_on, dict(self._held))
@@ -265,8 +265,6 @@ class SmallCapStrategy(Strategy):
     def _ensure(self, ctx: DayContext) -> None:
         if self._ready:
             return
-        dates = list(ctx._store.run_dates)
-        self._rebalance = week_end_asofs(dates)
         if self._data is None:
             self._data = load_small_cap_data(ctx.symbols)
         self._bind_symbol_cache(ctx.symbols)

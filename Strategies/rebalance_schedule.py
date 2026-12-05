@@ -99,6 +99,51 @@ def every_n_asofs(dates: Sequence[str], every: int) -> Set[str]:
     return {days[i] for i in range(0, len(days), n)}
 
 
+def week_ended(asof: str, execute_on: Optional[str]) -> bool:
+    """信号日是否是当周最后一个交易日。execute_on 是下一交易日，没有则只认周五。"""
+    ts = pd.Timestamp(asof)
+    weekday = int(ts.weekday())
+    if weekday == 4:
+        return True
+    if weekday > 4 or not execute_on:
+        return False
+    nxt = pd.Timestamp(execute_on)
+    return (int(nxt.isocalendar().year), int(nxt.isocalendar().week)) != (
+        int(ts.isocalendar().year),
+        int(ts.isocalendar().week),
+    )
+
+
+def is_rebalance_asof(
+    dates: Sequence[str],
+    spec: RebalanceSpec,
+    *,
+    active_index: int = 0,
+    asof: str,
+    execute_on: Optional[str] = None,
+    t: Optional[int] = None,
+) -> bool:
+    """用已经可见的交易日判断今天要不要调仓，不依赖未来日期。"""
+    if not spec.holds_between:
+        return True
+    if spec.mode == "weekly":
+        return week_ended(str(asof), None if execute_on is None else str(execute_on))
+    start = max(0, int(active_index))
+    if spec.mode == "every":
+        n = max(1, int(spec.every))
+        if t is not None:
+            i = int(t) - start
+            return i >= 0 and i % n == 0
+        days = [str(d) for d in dates]
+        active = days[start:] if start < len(days) else []
+        try:
+            i = active.index(str(asof))
+        except ValueError:
+            return False
+        return i % n == 0
+    return True
+
+
 def schedule_asofs(
     dates: Sequence[str],
     spec: RebalanceSpec,
@@ -131,17 +176,20 @@ class RebalanceGate:
     def __init__(self, spec: RebalanceSpec):
         self.spec = spec
         self._held: Optional[dict] = None
-        self._days: Optional[Set[str]] = None
 
     def skip(self, ctx: DayContext) -> Optional[TargetHoldings]:
         if not self.spec.holds_between:
             return None
-        if self._days is None:
-            active = int(getattr(ctx._store, "active_index", 0) or 0)
-            self._days = schedule_asofs(
-                list(ctx._store.dates), self.spec, active_index=active
-            ) or set()
-        if ctx.asof in self._days:
+        active = int(getattr(ctx._store, "active_index", 0) or 0)
+        due = is_rebalance_asof(
+            (),
+            self.spec,
+            active_index=active,
+            asof=ctx.asof,
+            execute_on=ctx.execute_on,
+            t=int(ctx._t),
+        )
+        if due:
             return None
         if self._held:
             return TargetHoldings(ctx.asof, ctx.execute_on, dict(self._held))

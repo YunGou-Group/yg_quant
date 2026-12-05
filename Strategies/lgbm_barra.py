@@ -29,7 +29,15 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-from FactorEvaluates.exposure_engine import RAW_STYLE_NAMES, SIZE_NAME, ExposureEngine
+from FactorEvaluates.exposure_engine import (
+    NLSIZE_NAME,
+    RAW_STYLE_NAMES,
+    SIZE_NAME,
+    ExposureEngine,
+    _jq_standardize,
+    _residualize_on_one,
+    _winsorize_sigma_rows,
+)
 from FactorEvaluates.industry_panel import load_l1_code_panel
 from DataStore import MarketPanelLoader
 from StrategyEngine.allocators import Allocator, EqualWeight
@@ -80,6 +88,7 @@ class _BarraBook:
     expo: np.ndarray
     xt: np.ndarray
     weights: np.ndarray
+    style_k: int
 
 
 def _window2(panel: np.ndarray, t: int, need: int) -> np.ndarray:
@@ -123,41 +132,111 @@ def _wls_fit(
     return resid, beta
 
 
+def _active_design(x: np.ndarray, style_k: int) -> np.ndarray:
+    """风格列保留。行业列里整列还没有观测的去掉，不把以后才出现的行业放进回归。"""
+    row = np.asarray(x, dtype=np.float64)
+    k = max(0, min(int(style_k), int(row.shape[1])))
+    if k >= row.shape[1]:
+        return row[:, :k] if k else row[:, :0]
+    ind = row[:, k:]
+    keep = np.isfinite(ind).any(axis=0)
+    if not np.any(keep):
+        return row[:, :k]
+    return np.concatenate([row[:, :k], ind[:, keep]], axis=1)
+
+
+def _causal_industry_block(codes: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """行业哑变量。参照行业和列只由截至当天的成分计数决定。
+
+    尚未出现的行业、以及当天的参照行业，整列为空，回归时剔除。
+    返回 (日期, 股票, 行业数)；行业数为整段里出现过的个数，多出来的列在出现前是空的。
+    """
+    grid = np.asarray(codes, dtype=object)
+    use = np.asarray(mask, dtype=bool)
+    if grid.shape != use.shape:
+        raise ValueError(f"行业代码 {grid.shape} 与 mask {use.shape} 不一致")
+    n_dates, n_stocks = grid.shape
+    flat = pd.Series(np.where(use, grid, None).reshape(-1), dtype=object)
+    ids, _uniques = pd.factorize(flat, use_na_sentinel=True)
+    ids = np.asarray(ids, dtype=np.int32).reshape(n_dates, n_stocks)
+    n_ind = int(ids.max()) + 1 if np.any(ids >= 0) else 0
+    out = np.full((n_dates, n_stocks, n_ind), np.nan, dtype=np.float64)
+    if n_ind == 0:
+        return out
+    counts = np.zeros(n_ind, dtype=np.int64)
+    for t in range(n_dates):
+        row = ids[t]
+        valid = row >= 0
+        if np.any(valid):
+            counts += np.bincount(row[valid], minlength=n_ind)
+        seen = np.flatnonzero(counts > 0)
+        if seen.size == 0:
+            continue
+        ref = int(seen[int(np.argmax(counts[seen]))])
+        active = seen[seen != ref]
+        if active.size == 0:
+            continue
+        block = np.full((n_stocks, active.size), np.nan, dtype=np.float64)
+        block[valid] = (row[valid, None] == active[None, :]).astype(np.float64)
+        out[t][:, active] = block
+    return out
+
+
 def _residualize_panel(
     y_panel: np.ndarray,
     expo: np.ndarray,
     weights: np.ndarray,
     mask: np.ndarray,
     min_obs: int,
+    style_k: int,
 ) -> np.ndarray:
-    """每天把一列因子对当日 X_T 做市值 WLS，返回残差面板。"""
+    """每天把一列因子对当日已可见的 X_T 做市值 WLS，返回残差面板。"""
     y = np.asarray(y_panel, dtype=np.float64)
     x = np.asarray(expo, dtype=np.float64)
     w = np.asarray(weights, dtype=np.float64)
     m = np.asarray(mask, dtype=bool)
     out = np.full(y.shape, np.nan, dtype=np.float64)
-    floor = max(int(min_obs), int(x.shape[2]) + 6)
     for t in range(int(y.shape[0])):
+        design = _active_design(x[t], style_k)
+        floor = max(int(min_obs), int(design.shape[1]) + 6)
         if int(m[t].sum()) < floor:
             continue
-        out[t], _ = _wls_fit(y[t], x[t], w[t], floor)
+        out[t], _ = _wls_fit(y[t], design, w[t], floor)
     return out
 
 
 def residual_factor_panel(store, book: _BarraBook, name: str) -> np.ndarray:
+    """因子对 X_T 的残差。缓存随可见日期延长，只补新行。"""
     bag = getattr(store, "_lgbm_barra_xresid", None)
     if bag is None:
         bag = {}
         setattr(store, "_lgbm_barra_xresid", bag)
-    key = (id(book.xt), str(name))
+    raw = np.asarray(store.panel_for(name), dtype=np.float64)
+    mask = np.asarray(store.mask, dtype=bool)
+    n = min(int(raw.shape[0]), int(book.xt.shape[0]), int(mask.shape[0]))
+    key = str(name)
     cached = bag.get(key)
-    if cached is None:
-        raw = np.asarray(store.panel_for(name), dtype=np.float64)
-        mask = np.asarray(store.mask, dtype=bool)
-        floor = max(MIN_RESID_OBS, int(book.xt.shape[2]) + 6)
+    start = 0 if cached is None else int(cached.shape[0])
+    if cached is not None and start >= n and cached.shape[1] == raw.shape[1]:
+        return cached[:n]
+    if start > n:
+        start = 0
+        cached = None
+    if cached is None or start == 0:
         logger.info("lgbm_barra 因子残差化 %s", name)
-        cached = _residualize_panel(raw, book.xt, book.weights, mask, floor)
-        bag[key] = cached
+    extra = _residualize_panel(
+        raw[start:n],
+        book.xt[start:n],
+        book.weights[start:n],
+        mask[start:n],
+        MIN_RESID_OBS,
+        int(book.style_k),
+    )
+    if cached is None or start == 0:
+        cached = extra
+    else:
+        cached = np.concatenate([cached[:start], extra], axis=0)
+    bag[key] = cached
     return cached
 
 
@@ -372,21 +451,17 @@ def _build_book(
     dates = pd.Index([str(d) for d in store.dates])
     symbols = pd.Index([str(s) for s in store.symbols])
     mask = pd.DataFrame(np.asarray(store.mask, dtype=bool), index=dates, columns=symbols)
-    industry = None
-    labels = None
     try:
-        industry, labels = load_l1_code_panel(MarketPanelLoader().storage, dates, symbols)
+        industry, _labels = load_l1_code_panel(MarketPanelLoader().storage, dates, symbols)
         if industry is None or industry.empty:
-            industry, labels = None, None
+            industry = None
             logger.warning("lgbm_barra 无申万一级，仅对风格回归")
     except Exception:
         logger.exception("lgbm_barra 加载行业失败，仅对风格回归")
-        industry, labels = None, None
+        industry = None
 
     logger.info("lgbm_barra 组装 Barra 暴露 %s 日 × %s 只", len(dates), len(symbols))
-    expo_mat = ExposureEngine().build(
-        raw, mask, industry_codes=industry, industry_labels=labels
-    )
+    expo_mat = ExposureEngine().build(raw, mask)
     names = [n for n in expo_mat.names if n in expo_mat.panels]
     cols = [
         np.asarray(expo_mat.panels[n].to_numpy(dtype=np.float64, copy=False))
@@ -394,18 +469,26 @@ def _build_book(
     ]
     if not cols:
         raise ValueError("lgbm_barra 暴露矩阵为空")
-    expo = np.stack(cols, axis=2)
-    style_k = sum(1 for n in names if not str(n).startswith("ind_"))
-    style_k = max(1, min(style_k, expo.shape[2]))
+    style = np.stack(cols, axis=2)
+    style_k = int(style.shape[2])
+    if industry is not None:
+        ind = _causal_industry_block(industry.to_numpy(dtype=object), mask.to_numpy(dtype=bool))
+        expo = np.concatenate([style, ind], axis=2) if ind.shape[2] else style
+        logger.info(
+            "lgbm_barra 行业哑变量按截至当日的成分计数选取参照，行业列 %s",
+            int(ind.shape[2]),
+        )
+    else:
+        expo = style
     weights = np.asarray(expo_mat.weights.to_numpy(dtype=np.float64), dtype=np.float64)
     close = np.asarray(store.panel_for("close"), dtype=np.float64)
     mask_arr = np.asarray(store.mask, dtype=bool)
-    n_dates, n_stocks, n_k = expo.shape
+    n_dates, n_stocks, _n_k = expo.shape
     h = int(horizon)
     fwd = np.full((n_dates, n_stocks), np.nan, dtype=np.float64)
     daily = np.full((n_dates, n_stocks), np.nan, dtype=np.float64)
     with np.errstate(invalid="ignore", divide="ignore"):
-        if h >= 1:
+        if n_dates > h >= 1:
             c0 = close[: n_dates - h]
             c1 = close[h:]
             fwd[: n_dates - h] = np.where(
@@ -422,11 +505,12 @@ def _build_book(
         )
     resid_1d = np.full((n_dates, n_stocks), np.nan, dtype=np.float64)
     factor_ret = np.full((n_dates, style_k), np.nan, dtype=np.float64)
-    floor = max(MIN_RESID_OBS, n_k + 6)
     for t in range(n_dates):
+        design = _active_design(expo[t], style_k)
+        floor = max(MIN_RESID_OBS, int(design.shape[1]) + 6)
         if int(mask_arr[t].sum()) < floor or not np.isfinite(daily[t]).any():
             continue
-        resid, beta = _wls_fit(daily[t], expo[t], weights[t], floor)
+        resid, beta = _wls_fit(daily[t], design, weights[t], floor)
         resid_1d[t] = resid
         if beta.size > 1:
             take = min(style_k, beta.size - 1)
@@ -438,22 +522,39 @@ def _build_book(
     if label == "style":
         logger.info("lgbm_barra 标签=风格收割 x'f̂·H window=%s", win)
         return _BarraBook(
-            label=harvest, harvest=harvest, expo=x_style, xt=expo, weights=weights
+            label=harvest,
+            harvest=harvest,
+            expo=x_style,
+            xt=expo,
+            weights=weights,
+            style_k=style_k,
         )
     if label == "resid":
         resid_h = np.full((n_dates, n_stocks), np.nan, dtype=np.float64)
         for t in range(n_dates):
+            design = _active_design(expo[t], style_k)
+            floor = max(MIN_RESID_OBS, int(design.shape[1]) + 6)
             if int(mask_arr[t].sum()) < floor or not np.isfinite(fwd[t]).any():
                 continue
-            resid_h[t], _ = _wls_fit(fwd[t], expo[t], weights[t], floor)
+            resid_h[t], _ = _wls_fit(fwd[t], design, weights[t], floor)
         logger.info("lgbm_barra 标签=持有期特异收益 residual(r, X_T) H=%s", h)
         return _BarraBook(
-            label=resid_h, harvest=harvest, expo=x_style, xt=expo, weights=weights
+            label=resid_h,
+            harvest=harvest,
+            expo=x_style,
+            xt=expo,
+            weights=weights,
+            style_k=style_k,
         )
     if label == "raw":
         logger.info("lgbm_barra 标签=持有期收益 window=%s", win)
         return _BarraBook(
-            label=fwd, harvest=harvest, expo=x_style, xt=expo, weights=weights
+            label=fwd,
+            harvest=harvest,
+            expo=x_style,
+            xt=expo,
+            weights=weights,
+            style_k=style_k,
         )
 
     spec = _rolling_nanstd(resid_1d, win, min_obs=20)
@@ -492,25 +593,488 @@ def _build_book(
             win,
         )
     return _BarraBook(
-        label=label_arr, harvest=harvest, expo=x_style, xt=expo, weights=weights
+        label=label_arr,
+        harvest=harvest,
+        expo=x_style,
+        xt=expo,
+        weights=weights,
+        style_k=style_k,
     )
 
 
-def barra_book(
-    store, horizon: int, vol_window: int, label: str, barra_lambda: float
-) -> _BarraBook:
-    key = (int(horizon), int(vol_window), str(label), round(float(barra_lambda), 6))
-    bag = getattr(store, "_lgbm_barra_books", None)
-    if bag is None:
-        bag = {}
-        setattr(store, "_lgbm_barra_books", bag)
-    book = bag.get(key)
-    if book is None:
-        book = _build_book(
-            store, int(horizon), int(vol_window), str(label), float(barra_lambda)
+def _harvest_row(
+    x_row: np.ndarray, factor_ret: np.ndarray, t: int, window: int, horizon: int
+) -> np.ndarray:
+    """x_t' f̂_t · H。f̂ 是 t 之前窗口里的列均值，和 ``_style_harvest`` 的一行相同。"""
+    out = np.full(int(x_row.shape[0]), np.nan, dtype=np.float64)
+    a = max(0, int(t) - int(window))
+    block = np.asarray(factor_ret[a:int(t)], dtype=np.float64)
+    if block.ndim != 2 or block.shape[0] == 0 or block.shape[1] == 0:
+        return out
+    valid = np.isfinite(block)
+    count = valid.sum(axis=0).astype(np.float64)
+    total = np.where(valid, block, 0.0).sum(axis=0)
+    fhat = np.full(block.shape[1], np.nan, dtype=np.float64)
+    okc = count >= 20.0
+    fhat[okc] = total[okc] / count[okc]
+    if not np.all(np.isfinite(fhat)):
+        return out
+    x = np.asarray(x_row[:, : block.shape[1]], dtype=np.float64)
+    ok = np.all(np.isfinite(x), axis=1)
+    out[ok] = x[ok] @ fhat * float(horizon)
+    return out
+
+
+def _style_rows(raw: Dict[str, np.ndarray], mask: np.ndarray):
+    """一行截面的风格暴露，公式与 ``ExposureEngine.build`` 不含行业时相同。"""
+    mask_arr = np.asarray(mask, dtype=bool)
+    size = np.asarray(raw[SIZE_NAME], dtype=np.float64)
+    weights = np.where(mask_arr, np.exp(size), np.nan)
+    z: Dict[str, np.ndarray] = {}
+    ordered = []
+    for name in RAW_STYLE_NAMES:
+        if name not in raw:
+            continue
+        arr = np.where(mask_arr, np.asarray(raw[name], dtype=np.float64), np.nan)
+        arr = _winsorize_sigma_rows(arr, 2.5, min_obs=20)
+        z[name] = _jq_standardize(arr, weights, min_obs=20)
+        ordered.append(name)
+    if SIZE_NAME not in z:
+        raise ValueError("lgbm_barra 暴露矩阵为空")
+    size_z = z[SIZE_NAME]
+    nlsize = _residualize_on_one(size_z ** 3, size_z, weights)
+    nlsize = np.where(mask_arr, nlsize, np.nan)
+    z[NLSIZE_NAME] = _jq_standardize(nlsize, weights, min_obs=20)
+    cols = []
+    for name in ordered:
+        cols.append(z[name])
+        if name == SIZE_NAME:
+            cols.append(z[NLSIZE_NAME])
+    if not cols:
+        raise ValueError("lgbm_barra 暴露矩阵为空")
+    return np.stack(cols, axis=2), weights
+
+
+def _industry_spans(members: pd.DataFrame):
+    """和 ``_fill_code_panel`` 相同的生效区间，按符号归好，后面只填新日期。"""
+    work = members.dropna(subset=["symbol", "industry_code"]).copy()
+    work["in_ts"] = pd.to_datetime(work.get("in_date"), errors="coerce")
+    work["out_ts"] = pd.to_datetime(work.get("out_date"), errors="coerce")
+    work = work.sort_values(["in_ts"], na_position="first")
+    spans: Dict[str, list] = {}
+    for rec in work.itertuples(index=False):
+        spans.setdefault(str(rec.symbol), []).append(
+            (rec.in_ts, rec.out_ts, str(rec.industry_code))
         )
-        bag[key] = book
-    return book
+    return spans
+
+
+def _codes_on_dates(spans, dates, symbols) -> np.ndarray:
+    date64 = pd.to_datetime(pd.Index(dates)).to_numpy(dtype="datetime64[ns]")
+    grid = np.empty((len(date64), len(symbols)), dtype=object)
+    grid[:] = None
+    if len(date64) == 0:
+        return grid
+    start0 = date64.min()
+    open_end = date64.max() + np.timedelta64(1, "D")
+    for j, sym in enumerate(symbols):
+        intervals = spans.get(str(sym))
+        if not intervals:
+            continue
+        col = grid[:, j]
+        for in_ts, out_ts, code in intervals:
+            start = start0 if pd.isna(in_ts) else np.datetime64(in_ts, "ns")
+            stop = open_end if pd.isna(out_ts) else np.datetime64(out_ts, "ns")
+            sl = (date64 >= start) & (date64 < stop)
+            if sl.any():
+                col[sl] = code
+    return grid
+
+
+class _IndustryCursor:
+    """行业哑变量的游标。列号按首次出现固定，参照只用截至当天的计数。"""
+
+    def __init__(self):
+        self.ids: Dict[str, int] = {}
+        self.counts = np.zeros(0, dtype=np.int64)
+
+    def append(self, codes: np.ndarray, mask: np.ndarray) -> np.ndarray:
+        grid = np.asarray(codes, dtype=object)
+        use = np.asarray(mask, dtype=bool)
+        n_rows, n_stocks = grid.shape
+        flat = pd.Series(np.where(use, grid, None).reshape(-1), dtype=object)
+        local, uniques = pd.factorize(flat, use_na_sentinel=True)
+        local = np.asarray(local, dtype=np.int32).reshape(n_rows, n_stocks)
+        if len(uniques):
+            remap = np.full(len(uniques), -1, dtype=np.int32)
+            for i, code in enumerate(uniques):
+                key = str(code)
+                gid = self.ids.get(key)
+                if gid is None:
+                    gid = len(self.ids)
+                    self.ids[key] = gid
+                remap[i] = gid
+            ids = np.where(local >= 0, remap[np.clip(local, 0, len(uniques) - 1)], -1)
+        else:
+            ids = np.full((n_rows, n_stocks), -1, dtype=np.int32)
+        n_ind = len(self.ids)
+        if int(self.counts.size) < n_ind:
+            grown = np.zeros(n_ind, dtype=np.int64)
+            grown[: int(self.counts.size)] = self.counts
+            self.counts = grown
+        out = np.full((n_rows, n_stocks, n_ind), np.nan, dtype=np.float64)
+        if n_ind == 0:
+            return out
+        for t in range(n_rows):
+            row = ids[t]
+            valid = row >= 0
+            if np.any(valid):
+                self.counts += np.bincount(row[valid], minlength=n_ind).astype(np.int64)
+            seen = np.flatnonzero(self.counts > 0)
+            if seen.size == 0:
+                continue
+            ref = int(seen[int(np.argmax(self.counts[seen]))])
+            active = seen[seen != ref]
+            if active.size == 0:
+                continue
+            block = np.full((n_stocks, int(active.size)), np.nan, dtype=np.float64)
+            block[valid] = (row[valid, None] == active[None, :]).astype(np.float64)
+            out[t][:, active] = block
+        return out
+
+
+class _BarraCursor:
+    """账面放在策略实例上，只补信号日已经能算的行。"""
+
+    def __init__(self, key, horizon: int, vol_window: int, label: str, barra_lambda: float):
+        self.key = key
+        self.horizon = max(1, int(horizon))
+        self.vol_window = max(20, int(vol_window))
+        self.label_name = str(label)
+        self.barra_lambda = float(barra_lambda)
+        self.n = 0
+        self.cap = 0
+        self.style_k = 0
+        self.ind_k = 0
+        self.xt: Optional[np.ndarray] = None
+        self.weights: Optional[np.ndarray] = None
+        self.daily: Optional[np.ndarray] = None
+        self.fwd: Optional[np.ndarray] = None
+        self.resid_1d: Optional[np.ndarray] = None
+        self.factor_ret: Optional[np.ndarray] = None
+        self.harvest: Optional[np.ndarray] = None
+        self.label_arr: Optional[np.ndarray] = None
+        self._daily_done = 0
+        self._fwd_done = 0
+        self._new_daily = (0, 0)
+        self._new_fwd = (0, 0)
+        self._industry = _IndustryCursor()
+        self._members: Optional[pd.DataFrame] = None
+        self._spans = None
+        self._industry_off = False
+        self._announced = False
+        self._logged_ind = -1
+
+    def advance(self, store, through: int) -> _BarraBook:
+        end = int(through) + 1
+        n_visible = len(store.dates)
+        if end < 1 or end > n_visible:
+            raise IndexError(f"账面只能写到可见长度 {n_visible}，收到 {end}")
+        if end > self.n:
+            self._extend(store, end)
+        return self._view(end)
+
+    def _view(self, n: int) -> _BarraBook:
+        if self.xt is None or self.style_k <= 0:
+            raise ValueError("lgbm_barra 账面还没有风格暴露")
+        return _BarraBook(
+            label=self.label_arr[:n],
+            harvest=self.harvest[:n],
+            expo=self.xt[:n, :, : self.style_k],
+            xt=self.xt[:n],
+            weights=self.weights[:n],
+            style_k=self.style_k,
+        )
+
+    def _extend(self, store, end: int) -> None:
+        dates = [str(d) for d in store.dates][:end]
+        symbols = pd.Index([str(s) for s in store.symbols])
+        n_stocks = int(len(symbols))
+        lo = self.n
+        style, weights = self._style_chunk(store, lo, end, dates, symbols)
+        if self.style_k and int(style.shape[2]) != self.style_k:
+            raise ValueError("风格列数在追加过程中变了")
+        ind = self._industry_chunk(store, lo, end, dates, symbols)
+        chunk_k = 0 if ind is None else int(ind.shape[2])
+        ind_k = max(self.ind_k, chunk_k)
+        self._ensure(end, n_stocks, int(style.shape[2]), ind_k)
+        self.xt[lo:end, :, : self.style_k] = style
+        if ind is not None and chunk_k:
+            self.xt[lo:end, :, self.style_k : self.style_k + chunk_k] = ind
+        self.weights[lo:end] = weights
+        close = np.asarray(store.panel_for("close"), dtype=np.float64)[:end]
+        mask = np.asarray(store.mask, dtype=bool)[:end]
+        self._fill_returns(close, end)
+        self._fit_daily(mask)
+        self._fit_labels(mask)
+        self._fill_harvest(lo, end)
+        self.n = end
+        if not self._announced:
+            self._announce()
+            self._announced = True
+
+    def _announce(self) -> None:
+        h = self.horizon
+        win = self.vol_window
+        if self.label_name == "style":
+            logger.info("lgbm_barra 标签=风格收割 x'f̂·H window=%s", win)
+        elif self.label_name == "resid":
+            logger.info("lgbm_barra 标签=持有期特异收益 residual(r, X_T) H=%s", h)
+        elif self.label_name == "raw":
+            logger.info("lgbm_barra 标签=持有期收益 window=%s", win)
+        elif self.label_name == "sharpe":
+            logger.info("lgbm_barra 标签=持有期收益/Barra总风险 window=%s", win)
+        else:
+            logger.info(
+                "lgbm_barra 标签=效用 r-λσ² Barra λ=%s window=%s",
+                self.barra_lambda,
+                win,
+            )
+
+    def _style_chunk(self, store, lo: int, hi: int, dates, symbols: pd.Index):
+        raw: Dict[str, np.ndarray] = {}
+        for name in RAW_STYLE_NAMES:
+            try:
+                arr = np.asarray(store.panel_for(name), dtype=np.float64)[:hi]
+            except KeyError:
+                continue
+            if arr.shape[0] < hi or arr.shape[1] != len(symbols):
+                continue
+            raw[name] = arr[lo:hi]
+        if SIZE_NAME not in raw:
+            raise ValueError("lgbm_barra 缺少 style_size，无法组 Barra 暴露（需已入库 CNE5 风格因子）")
+        mask = np.asarray(store.mask, dtype=bool)[:hi][lo:hi]
+        if lo == 0:
+            logger.info("lgbm_barra 组装 Barra 暴露 %s 日 × %s 只", hi, len(symbols))
+        return _style_rows(raw, mask)
+
+    def _industry_chunk(self, store, lo: int, hi: int, dates, symbols: pd.Index):
+        if self._industry_off:
+            return None
+        if self._members is None:
+            try:
+                from FactorEvaluates.industry_panel import INDUSTRY_SRC, _read_members
+
+                self._members = _read_members(MarketPanelLoader().storage, INDUSTRY_SRC, "l1")
+            except Exception:
+                logger.exception("lgbm_barra 加载行业失败，仅对风格回归")
+                self._industry_off = True
+                return None
+            if self._members is None or self._members.empty:
+                logger.warning("lgbm_barra 无申万一级，仅对风格回归")
+                self._industry_off = True
+                return None
+            self._spans = _industry_spans(self._members)
+        codes = _codes_on_dates(self._spans, dates[lo:hi], symbols)
+        use = np.asarray(store.mask, dtype=bool)[:hi][lo:hi]
+        if use.shape != codes.shape:
+            raise ValueError(f"行业 mask {use.shape} 与代码 {codes.shape} 不一致")
+        ind = self._industry.append(codes, use)
+        ind_k = int(ind.shape[2])
+        if ind_k > 0 and ind_k != self._logged_ind:
+            logger.info(
+                "lgbm_barra 行业哑变量按截至当日的成分计数选取参照，行业列 %s",
+                ind_k,
+            )
+            self._logged_ind = ind_k
+        if ind_k == 0:
+            return None
+        return ind
+
+    def _ensure(self, rows: int, n_stocks: int, style_k: int, ind_k: int) -> None:
+        width = int(style_k) + int(ind_k)
+        if self.xt is None:
+            self.style_k = int(style_k)
+            self.ind_k = int(ind_k)
+            self._allocate(max(int(rows), 32), n_stocks, width)
+            return
+        if int(ind_k) != self.ind_k or int(style_k) != self.style_k:
+            self._widen(n_stocks, int(style_k), int(ind_k))
+        if int(rows) > self.cap:
+            self._grow(max(int(rows), self.cap * 2), n_stocks)
+
+    def _allocate(self, cap: int, n_stocks: int, width: int) -> None:
+        self.cap = int(cap)
+        self.xt = np.full((self.cap, n_stocks, width), np.nan, dtype=np.float64)
+        self.weights = np.full((self.cap, n_stocks), np.nan, dtype=np.float64)
+        self.daily = np.full((self.cap, n_stocks), np.nan, dtype=np.float64)
+        self.fwd = np.full((self.cap, n_stocks), np.nan, dtype=np.float64)
+        self.resid_1d = np.full((self.cap, n_stocks), np.nan, dtype=np.float64)
+        self.factor_ret = np.full((self.cap, self.style_k), np.nan, dtype=np.float64)
+        self.harvest = np.full((self.cap, n_stocks), np.nan, dtype=np.float64)
+        self.label_arr = np.full((self.cap, n_stocks), np.nan, dtype=np.float64)
+
+    def _grow(self, cap: int, n_stocks: int) -> None:
+        old = self.cap
+        width = int(self.xt.shape[2])
+
+        def _longer(arr: np.ndarray) -> np.ndarray:
+            shape = (cap,) + arr.shape[1:]
+            out = np.full(shape, np.nan, dtype=np.float64)
+            out[:old] = arr[:old]
+            return out
+
+        self.xt = _longer(self.xt)
+        self.weights = _longer(self.weights)
+        self.daily = _longer(self.daily)
+        self.fwd = _longer(self.fwd)
+        self.resid_1d = _longer(self.resid_1d)
+        self.factor_ret = _longer(self.factor_ret)
+        self.harvest = _longer(self.harvest)
+        self.label_arr = _longer(self.label_arr)
+        self.cap = int(cap)
+        del n_stocks, width
+
+    def _widen(self, n_stocks: int, style_k: int, ind_k: int) -> None:
+        width = int(style_k) + int(ind_k)
+        grown = np.full((self.cap, n_stocks, width), np.nan, dtype=np.float64)
+        old_w = int(self.xt.shape[2])
+        grown[:, :, :old_w] = self.xt[:, :, :old_w]
+        self.xt = grown
+        self.style_k = int(style_k)
+        self.ind_k = int(ind_k)
+
+    def _fill_returns(self, close: np.ndarray, end: int) -> None:
+        h = self.horizon
+        daily_lo = self._daily_done
+        daily_hi = end - 1
+        self._write_return(self.daily, close, daily_lo, daily_hi, 1)
+        self._daily_done = daily_hi
+        self._new_daily = (daily_lo, daily_hi)
+        fwd_lo = self._fwd_done
+        fwd_hi = end - h
+        if fwd_hi > fwd_lo:
+            self._write_return(self.fwd, close, fwd_lo, fwd_hi, h)
+            self._fwd_done = fwd_hi
+        self._new_fwd = (fwd_lo, self._fwd_done)
+
+    @staticmethod
+    def _write_return(dst, close, lo: int, hi: int, lag: int) -> None:
+        if hi <= lo:
+            return
+        c0 = close[lo:hi]
+        c1 = close[lo + lag : hi + lag]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            dst[lo:hi] = np.where(
+                np.isfinite(c0) & (c0 > 0) & np.isfinite(c1) & (c1 > 0),
+                c1 / c0 - 1.0,
+                np.nan,
+            )
+
+    def _fit_daily(self, mask: np.ndarray) -> None:
+        lo, hi = self._new_daily
+        for t in range(lo, hi):
+            if not np.isfinite(self.daily[t]).any():
+                continue
+            design = _active_design(self.xt[t], self.style_k)
+            floor = max(MIN_RESID_OBS, int(design.shape[1]) + 6)
+            if int(mask[t].sum()) < floor:
+                continue
+            resid, beta = _wls_fit(self.daily[t], design, self.weights[t], floor)
+            self.resid_1d[t] = resid
+            if beta.size > 1:
+                take = min(self.style_k, int(beta.size) - 1)
+                self.factor_ret[t, :take] = beta[1 : 1 + take]
+
+    def _fit_labels(self, mask: np.ndarray) -> None:
+        lo, hi = self._new_fwd
+        name = self.label_name
+        if name == "style" or hi <= lo:
+            return
+        if name == "raw":
+            self.label_arr[lo:hi] = self.fwd[lo:hi]
+            return
+        if name == "resid":
+            for t in range(lo, hi):
+                if not np.isfinite(self.fwd[t]).any():
+                    continue
+                design = _active_design(self.xt[t], self.style_k)
+                floor = max(MIN_RESID_OBS, int(design.shape[1]) + 6)
+                if int(mask[t].sum()) < floor:
+                    continue
+                resid, _beta = _wls_fit(self.fwd[t], design, self.weights[t], floor)
+                self.label_arr[t] = resid
+            return
+        self._fill_risk_labels(lo, hi)
+
+    def _fill_risk_labels(self, lo: int, hi: int) -> None:
+        if hi <= lo:
+            return
+        win = self.vol_window
+        spec = _rolling_nanstd(self.resid_1d[:hi], win, min_obs=20)
+        spec = np.where(np.isfinite(spec) & (spec >= VOL_FLOOR), spec, VOL_FLOOR)
+        h = float(self.horizon)
+        for t in range(lo, hi):
+            if not np.isfinite(self.fwd[t]).any():
+                continue
+            a = max(0, t - win)
+            block = self.factor_ret[a:t, : self.style_k]
+            okf = np.isfinite(block).all(axis=1)
+            row = self.fwd[t].copy()
+            if int(okf.sum()) >= 20:
+                sample = np.cov(block[okf], rowvar=False)
+                if np.ndim(sample) == 0:
+                    sample = np.array([[float(sample)]], dtype=np.float64)
+                cov = _shrink_cov(sample, int(okf.sum()))
+                x = self.xt[t, :, : self.style_k]
+                finite = np.all(np.isfinite(x), axis=1)
+                if finite.any():
+                    xt = x[finite]
+                    sys = np.einsum("nk,kl,nl->n", xt, cov, xt)
+                    var = np.maximum(sys, 0.0) + np.square(spec[t, finite])
+                    h_var = var * h
+                    base = self.fwd[t, finite]
+                    if self.label_name == "sharpe":
+                        with np.errstate(invalid="ignore", divide="ignore"):
+                            got = base / np.sqrt(np.maximum(h_var, VOL_FLOOR**2))
+                        row[finite] = np.where(np.isfinite(got), got, base)
+                    else:
+                        got = base - self.barra_lambda * h_var
+                        row[finite] = np.where(np.isfinite(h_var), got, base)
+            self.label_arr[t] = row
+
+    def _fill_harvest(self, lo: int, end: int) -> None:
+        win = self.vol_window
+        h = self.horizon
+        for t in range(lo, end):
+            self.harvest[t] = _harvest_row(
+                self.xt[t, :, : self.style_k], self.factor_ret, t, win, h
+            )
+            if self.label_name == "style":
+                self.label_arr[t] = self.harvest[t]
+
+
+def barra_book(
+    store,
+    horizon: int,
+    vol_window: int,
+    label: str,
+    barra_lambda: float,
+    *,
+    through: Optional[int] = None,
+    owner=None,
+) -> _BarraBook:
+    """账面挂在 ``owner``（策略实例）上，追加到信号日 ``through``。"""
+    key = (int(horizon), int(vol_window), str(label), round(float(barra_lambda), 6))
+    holder = store if owner is None else owner
+    cur = getattr(holder, "_barra_cursor", None)
+    if cur is None or getattr(cur, "key", None) != key:
+        cur = _BarraCursor(
+            key, int(horizon), int(vol_window), str(label), float(barra_lambda)
+        )
+        setattr(holder, "_barra_cursor", cur)
+    end = len(store.dates) - 1 if through is None else int(through)
+    return cur.advance(store, end)
 
 
 def _feature_z(
@@ -854,10 +1418,16 @@ class LgbmBarraTopK(Strategy):
 
     def _lgbm_score(self, ctx: DayContext) -> np.ndarray:
         need = self.lookback + self.horizon
-        book = barra_book(
-            ctx._store, self.horizon, self.vol_window, self.label, self.barra_lambda
-        )
         t = int(ctx._t)
+        book = barra_book(
+            ctx._store,
+            self.horizon,
+            self.vol_window,
+            self.label,
+            self.barra_lambda,
+            through=t,
+            owner=self,
+        )
         mask = _window2(ctx._store.mask, t, need)
         label_hist = _window2(book.label, t, need)
         signs = [sign for _, sign in self.legs]
@@ -911,7 +1481,7 @@ class LgbmBarraTopK(Strategy):
         today = np.asarray(mask[-1], dtype=bool)
         score = _mix_harvest(score, today_h, today, self.harvest)
         if self.neutral:
-            xt_today = np.asarray(book.xt[t], dtype=np.float64)
+            xt_today = _active_design(np.asarray(book.xt[t], dtype=np.float64), book.style_k)
             score = _residualize_score(score, xt_today, today)
         if self._prev_score is not None and self._prev_score.shape == score.shape and self.smooth > 0:
             both = np.isfinite(score) & np.isfinite(self._prev_score)

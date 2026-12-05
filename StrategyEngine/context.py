@@ -54,16 +54,39 @@ class DayContext:
     def factor(self, name: str) -> np.ndarray:
         return self._store.factor_row(name, self._t)
 
+    @property
+    def dates(self):
+        """可见交易日，右端是信号日。"""
+        return self._store.dates
+
+    def window_bounds(self, lookback: int) -> tuple:
+        """历史窗口在面板上的 [t0, t1)。t1 是信号日的下一行，不含未来。"""
+        n = int(lookback)
+        if n < 1:
+            raise ValueError("lookback 必须为正整数")
+        t1 = self._t + 1
+        return max(0, t1 - n), t1
+
     def history(self, field: str, lookback: int) -> np.ndarray:
         """窗口右端为 asof（含当天），不会读到未来。"""
         n = int(lookback)
         if n < 1:
             raise ValueError("lookback 必须为正整数")
-        panel = self._store.panel_for(field)
-        t1 = self._t + 1
-        t0 = max(0, t1 - n)
-        sl = panel[t0:t1]
+        t0, t1 = self.window_bounds(n)
+        sl = self._store.panel_for(field)[t0:t1]
         if sl.shape[0] == n:
             return sl.copy()
         pad = np.full((n - sl.shape[0], sl.shape[1]), np.nan, dtype=np.float64)
+        return np.vstack([pad, sl])
+
+    def mask_history(self, lookback: int) -> np.ndarray:
+        """股票池窗口，右端为 asof。长度不足时前部补 False。"""
+        n = int(lookback)
+        if n < 1:
+            raise ValueError("lookback 必须为正整数")
+        t0, t1 = self.window_bounds(n)
+        sl = np.asarray(self._store.mask[t0:t1], dtype=bool)
+        if sl.shape[0] == n:
+            return sl.copy()
+        pad = np.zeros((n - sl.shape[0], sl.shape[1]), dtype=bool)
         return np.vstack([pad, sl])

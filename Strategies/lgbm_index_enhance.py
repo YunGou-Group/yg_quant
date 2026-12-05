@@ -124,56 +124,81 @@ class LgbmIndexEnhanceTopK(LgbmSizeNlTopK):
         self.active_share = float(np.clip(active_share, 0.0, 1.0))
         self._benchmark_weights: Optional[np.ndarray] = None
         self._benchmark_dates: Optional[np.ndarray] = None
+        self._snapshot_days: Optional[np.ndarray] = None
+        self._snapshots: Optional[np.ndarray] = None
+        self._bench_end = ""
 
     def _load_benchmark_weights(self, ctx: DayContext) -> None:
-        """把月度历史指数权重按 asof 向前填充到回测日；不会读取未来快照。"""
+        """把月度历史指数权重按 asof 向前填充。只读到当前信号日，并随可见日期延长。"""
+        dates = [str(d) for d in ctx.dates]
+        end = dates[-1]
+        if (
+            self._benchmark_weights is not None
+            and self._bench_end >= end
+            and self._benchmark_weights.shape[0] >= len(dates)
+        ):
+            return
         storage = SQLiteStorage(str(default_db_path()))
+        start = dates[0] if not self._bench_end else self._bench_end
         frame = storage.read_index_constituents(
             index_code=BENCHMARK_INDEX_CODE,
-            start_date=str(ctx._store.dates[0]),
-            end_date=str(ctx._store.dates[-1]),
+            start_date=start,
+            end_date=end,
         )
-        if frame.empty:
+        symbols = [str(s) for s in ctx.symbols]
+        columns = {symbol: i for i, symbol in enumerate(symbols)}
+        if frame is not None and not frame.empty:
+            frame = frame.copy()
+            frame["trade_date"] = pd.to_datetime(
+                frame["trade_date"], errors="coerce"
+            ).dt.strftime("%Y-%m-%d")
+            frame["weight"] = pd.to_numeric(frame["weight"], errors="coerce")
+            frame = frame.dropna(subset=["trade_date", "symbol", "weight"])
+            frame = frame[frame["weight"] > 0]
+            have = set() if self._snapshot_days is None else set(map(str, self._snapshot_days))
+            frame = frame[~frame["trade_date"].isin(have)]
+            if not frame.empty:
+                new_days = np.asarray(sorted(frame["trade_date"].unique()), dtype="U10")
+                extra = np.zeros((len(new_days), len(symbols)), dtype=np.float64)
+                day_pos = {str(day): i for i, day in enumerate(new_days)}
+                for row in frame.itertuples(index=False):
+                    col = columns.get(str(row.symbol))
+                    if col is not None:
+                        extra[day_pos[str(row.trade_date)], col] = float(row.weight)
+                if self._snapshots is None:
+                    self._snapshots = extra
+                    self._snapshot_days = new_days
+                else:
+                    self._snapshots = np.vstack([self._snapshots, extra])
+                    self._snapshot_days = np.concatenate([self._snapshot_days, new_days])
+                    order = np.argsort(self._snapshot_days, kind="mergesort")
+                    self._snapshot_days = self._snapshot_days[order]
+                    self._snapshots = self._snapshots[order]
+        if self._snapshots is None or self._snapshot_days is None or len(self._snapshot_days) == 0:
             raise ValueError(
                 f"缺少 {BENCHMARK_INDEX_CODE} 历史权重，请先更新 index_weight"
             )
-        frame = frame.copy()
-        frame["trade_date"] = pd.to_datetime(
-            frame["trade_date"], errors="coerce"
-        ).dt.strftime("%Y-%m-%d")
-        frame["weight"] = pd.to_numeric(frame["weight"], errors="coerce")
-        frame = frame.dropna(subset=["trade_date", "symbol", "weight"])
-        frame = frame[frame["weight"] > 0]
-        if frame.empty:
-            raise ValueError(f"{BENCHMARK_INDEX_CODE} 历史权重全为空")
-
-        symbols = [str(s) for s in ctx.symbols]
-        columns = {symbol: i for i, symbol in enumerate(symbols)}
-        snapshot_days = np.asarray(
-            sorted(frame["trade_date"].unique()), dtype="U10"
-        )
-        snapshots = np.zeros(
-            (len(snapshot_days), len(symbols)), dtype=np.float64
-        )
-        day_pos = {str(day): i for i, day in enumerate(snapshot_days)}
-        for row in frame.itertuples(index=False):
-            col = columns.get(str(row.symbol))
-            if col is not None:
-                snapshots[day_pos[str(row.trade_date)], col] = float(row.weight)
-
-        dates = np.asarray([str(d) for d in ctx._store.dates], dtype="U10")
-        index = np.searchsorted(snapshot_days, dates, side="right") - 1
-        weights = np.zeros((len(dates), len(symbols)), dtype=np.float64)
-        valid = index >= 0
-        weights[valid] = snapshots[index[valid]]
-        self._benchmark_weights = weights
-        self._benchmark_dates = dates
-        logger.info(
-            "中证1000历史权重已缓存：%s 个快照，%s~%s",
-            len(snapshot_days),
-            snapshot_days[0],
-            snapshot_days[-1],
-        )
+        filled = 0 if self._benchmark_weights is None else int(self._benchmark_weights.shape[0])
+        if self._benchmark_weights is None or filled < len(dates):
+            weights = np.zeros((len(dates), len(symbols)), dtype=np.float64)
+            if self._benchmark_weights is not None and filled:
+                weights[:filled] = self._benchmark_weights[:filled]
+            new_dates = np.asarray(dates[filled:], dtype="U10")
+            index = np.searchsorted(self._snapshot_days, new_dates, side="right") - 1
+            valid = index >= 0
+            rows = np.flatnonzero(valid) + filled
+            weights[rows] = self._snapshots[index[valid]]
+            self._benchmark_weights = weights
+        self._benchmark_dates = np.asarray(dates, dtype="U10")
+        self._bench_end = end
+        seen = len(self._snapshot_days)
+        if seen != getattr(self, "_logged_snaps", -1):
+            logger.info(
+                "中证1000历史权重已缓存：%s 个快照，截止 %s",
+                seen,
+                end,
+            )
+            self._logged_snaps = seen
 
     def _benchmark_weight(self, ctx: DayContext, tradable: np.ndarray) -> np.ndarray:
         if self._benchmark_weights is None:

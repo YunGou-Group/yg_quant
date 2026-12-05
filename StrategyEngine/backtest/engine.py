@@ -14,6 +14,7 @@ import pandas as pd
 from ..fill import Broker, FillReport
 from ..holdings import TargetHoldings
 from ..strategy import Strategy
+from .cursor import VisiblePanel
 from .executor import OpenFillExecutor
 from .panel import PanelStore
 
@@ -80,6 +81,7 @@ class Engine:
         opens = self.panel.market["open"]
         up = self.panel.market.get("up_limit")
         down = self.panel.market.get("down_limit")
+        view = VisiblePanel(self.panel)
 
         _LOG.info(
             "开始回测 %s 天 × %s 只（面板 %s 天，预热 %s）",
@@ -156,7 +158,8 @@ class Engine:
             cashes[k] = cash
             weights[k] = pos
             execute_on = self.panel.dates[t + 1] if t + 1 < n_dates else None
-            ctx = self.panel.day_context(
+            view.reveal(t + 1)
+            ctx = view.day_context(
                 t,
                 position=pos,
                 cash=cash,

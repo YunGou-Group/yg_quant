@@ -476,12 +476,7 @@ class LgbmShapeTopK(Strategy):
     def _lgbm_score(self, ctx: DayContext) -> np.ndarray:
         need = self.lookback + self.horizon
         close = ctx.history("close", need)
-        t1 = int(ctx._t) + 1
-        t0 = max(0, t1 - need)
-        mask = np.asarray(ctx._store.mask[t0:t1], dtype=bool)
-        if mask.shape[0] < need:
-            pad = np.zeros((need - mask.shape[0], mask.shape[1]), dtype=bool)
-            mask = np.vstack([pad, mask])
+        mask = ctx.mask_history(need)
         factor_hist = [ctx.history(name, need) for name, _ in self.legs]
         reuse = None if self._need_refit(ctx._t) else self.last_model
         kwargs = dict(

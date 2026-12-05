@@ -346,6 +346,19 @@ def step_weak_period(
     return WeakState(False, None)
 
 
+def clip_to_asof(series: Optional[pd.Series], asof: str) -> pd.Series:
+    """序列右端停在信号日。均线判断会再截一次，和直接喂全样本的结果相同。"""
+    if series is None or getattr(series, "empty", True):
+        return pd.Series(dtype="float64")
+    work = pd.to_numeric(series, errors="coerce")
+    work.index = pd.Index([str(i)[:10] for i in work.index])
+    return work.loc[work.index <= str(asof)[:10]]
+
+
+def visible_index(full: Mapping[str, pd.Series], asof: str) -> Dict[str, pd.Series]:
+    return {str(key): clip_to_asof(series, asof) for key, series in full.items()}
+
+
 def index_vs_ma(series: Optional[pd.Series], asof: str, ma_n: int = WEAK_MA) -> Optional[bool]:
     """True 站上均线，False 低于，None 不足或持平。"""
     if series is None or series.empty:
@@ -527,7 +540,8 @@ class WufuEtf(Strategy):
         )
         self._gate = RebalanceGate(self.rebalance)
         self._names: Dict[str, str] = dict(names) if names is not None else {}
-        self._index_close: Dict[str, pd.Series] = dict(index_close) if index_close is not None else {}
+        self._index_full: Dict[str, pd.Series] = dict(index_close) if index_close is not None else {}
+        self._index_close: Dict[str, pd.Series] = {}
         self._injected = names is not None
         self._index_injected = index_close is not None
         self._ready = False
@@ -549,7 +563,7 @@ class WufuEtf(Strategy):
         below, above, n_valid = self._weak_counts(ctx.asof)
         need = weak_vote_need(n_valid)
         self._weak = step_weak_period(
-            self._weak, ctx.asof, ctx._store.dates, below, above, need=need
+            self._weak, ctx.asof, ctx.dates, below, above, need=need
         )
         pool = self._pool(ctx.symbols, universe, avg_money, threshold)
         rows = self._metrics(ctx.symbols, pool, universe, closes, vols)
@@ -590,25 +604,25 @@ class WufuEtf(Strategy):
         )
 
     def _ensure(self, ctx: DayContext) -> None:
-        if self._ready:
-            return
-        self._index = {str(sym): i for i, sym in enumerate(ctx.symbols)}
-        if not self._injected:
-            try:
-                self._names = _load_etf_names()
-            except Exception:
-                logger.warning("etf_basic 名称加载失败，动态池将为空")
-                self._names = {}
-        if not self._index_injected:
-            loader = MarketPanelLoader()
-            loaded: Dict[str, pd.Series] = {}
-            for label, symbol in WEAK_INDEXES:
+        if not self._ready:
+            self._index = {str(sym): i for i, sym in enumerate(ctx.symbols)}
+            if not self._injected:
                 try:
-                    loaded[label] = loader.load_index_close(symbol)
+                    self._names = _load_etf_names()
                 except Exception:
-                    loaded[label] = pd.Series(dtype="float64")
-            self._index_close = loaded
-        self._ready = True
+                    logger.warning("etf_basic 名称加载失败，动态池将为空")
+                    self._names = {}
+            if not self._index_injected:
+                loader = MarketPanelLoader()
+                loaded: Dict[str, pd.Series] = {}
+                for label, symbol in WEAK_INDEXES:
+                    try:
+                        loaded[label] = loader.load_index_close(symbol)
+                    except Exception:
+                        loaded[label] = pd.Series(dtype="float64")
+                self._index_full = loaded
+            self._ready = True
+        self._index_close = visible_index(self._index_full, ctx.asof)
 
     def _weak_counts(self, asof: str) -> Tuple[int, int, int]:
         above = 0

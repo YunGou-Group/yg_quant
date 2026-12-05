@@ -85,12 +85,8 @@ class LgbmSizeNlTopK(LgbmWeightedTopK):
     def _lgbm_score(self, ctx: DayContext) -> np.ndarray:
         need = self.lookback + self.horizon
         close = ctx.history("close", need)
-        t1 = int(ctx._t) + 1
-        t0 = max(0, t1 - need)
-        mask = np.asarray(ctx._store.mask[t0:t1], dtype=bool)
-        if mask.shape[0] < need:
-            pad = np.zeros((need - mask.shape[0], mask.shape[1]), dtype=bool)
-            mask = np.vstack([pad, mask])
+        t0, t1 = ctx.window_bounds(need)
+        mask = ctx.mask_history(need)
         signs = [sign for _, sign in self.legs]
         factor_hist = [ctx.history(name, need) for name, _ in self.legs]
         expo = size_nlsize_expo_on_store(ctx._store)[t0:t1]

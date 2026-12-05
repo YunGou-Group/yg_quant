@@ -47,6 +47,7 @@ from Strategies.wufu import (
     avg_daily_yuan,
     dynamic_sector_pool,
     index_vs_ma,
+    visible_index,
     liquidity_threshold,
     momentum_score,
     passed_loss_filter,
@@ -261,7 +262,8 @@ class WufuXinChun(Strategy):
         self._gate = RebalanceGate(self.rebalance)
         self._names: Dict[str, str] = dict(names) if names is not None else {}
         self._list_dates: Dict[str, str] = dict(list_dates) if list_dates is not None else {}
-        self._index_close: Dict[str, pd.Series] = dict(index_close) if index_close is not None else {}
+        self._index_full: Dict[str, pd.Series] = dict(index_close) if index_close is not None else {}
+        self._index_close: Dict[str, pd.Series] = {}
         self._injected = names is not None
         self._list_injected = list_dates is not None
         self._index_injected = index_close is not None
@@ -289,21 +291,21 @@ class WufuXinChun(Strategy):
         if stopped:
             self._defense_until = ctx.asof
             logger.info("调仓 %s 止损，进入 %s 日防御", ctx.asof, STOP_DEFENSE_DAYS)
-        in_defense = self._in_defense(ctx.asof, ctx._store.dates)
+        in_defense = self._in_defense(ctx.asof, ctx.dates)
         if in_defense or stopped:
             return self._emit(ctx, self._defensive_or_empty(ctx, universe, closes[-1]))
 
         below, above, n_valid = self._weak_counts(ctx.asof)
         need = weak_vote_need(n_valid)
         self._weak = step_weak_period(
-            self._weak, ctx.asof, ctx._store.dates, below, above, need=need
+            self._weak, ctx.asof, ctx.dates, below, above, need=need
         )
 
         skipped = self._gate.skip(ctx)
         if skipped is not None:
             return skipped
 
-        hold_days = _count_days(ctx._store.dates, self._hold_start, ctx.asof)
+        hold_days = _count_days(ctx.dates, self._hold_start, ctx.asof)
         if holdings and hold_days < MIN_HOLD_DAYS:
             logger.info("调仓 %s 最短持仓 %s/%s，续持 %s", ctx.asof, hold_days, MIN_HOLD_DAYS, holdings)
             return self._emit(ctx, holdings[: self.n])
@@ -391,30 +393,30 @@ class WufuXinChun(Strategy):
         return []
 
     def _ensure(self, ctx: DayContext) -> None:
-        if self._ready:
-            return
-        self._weak = WeakState()
-        self._index = {str(sym): i for i, sym in enumerate(ctx.symbols)}
-        if not self._injected or not self._list_injected:
-            try:
-                names, listed = _load_etf_meta()
-            except Exception:
-                logger.warning("etf_basic 加载失败，动态池将为空")
-                names, listed = {}, {}
-            if not self._injected:
-                self._names = names
-            if not self._list_injected:
-                self._list_dates = listed
-        if not self._index_injected:
-            loader = MarketPanelLoader()
-            loaded: Dict[str, pd.Series] = {}
-            for label, symbol in WEAK_INDEXES:
+        if not self._ready:
+            self._weak = WeakState()
+            self._index = {str(sym): i for i, sym in enumerate(ctx.symbols)}
+            if not self._injected or not self._list_injected:
                 try:
-                    loaded[label] = loader.load_index_close(symbol)
+                    names, listed = _load_etf_meta()
                 except Exception:
-                    loaded[label] = pd.Series(dtype="float64")
-            self._index_close = loaded
-        self._ready = True
+                    logger.warning("etf_basic 加载失败，动态池将为空")
+                    names, listed = {}, {}
+                if not self._injected:
+                    self._names = names
+                if not self._list_injected:
+                    self._list_dates = listed
+            if not self._index_injected:
+                loader = MarketPanelLoader()
+                loaded: Dict[str, pd.Series] = {}
+                for label, symbol in WEAK_INDEXES:
+                    try:
+                        loaded[label] = loader.load_index_close(symbol)
+                    except Exception:
+                        loaded[label] = pd.Series(dtype="float64")
+                self._index_full = loaded
+            self._ready = True
+        self._index_close = visible_index(self._index_full, ctx.asof)
 
     def _weak_counts(self, asof: str) -> Tuple[int, int, int]:
         above = 0

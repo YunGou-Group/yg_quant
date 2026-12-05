@@ -299,12 +299,7 @@ class LgbmTcTopK(LgbmWeightedTopK):
             return
         need = self.lookback + self.horizon
         close = ctx.history("close", need)
-        t1 = int(ctx._t) + 1
-        t0 = max(0, t1 - need)
-        mask = np.asarray(ctx._store.mask[t0:t1], dtype=bool)
-        if mask.shape[0] < need:
-            pad = np.zeros((need - mask.shape[0], mask.shape[1]), dtype=bool)
-            mask = np.vstack([pad, mask])
+        mask = ctx.mask_history(need)
         signs = [sign for _, sign in self.legs]
         factor_hist = [ctx.history(name, need) for name, _ in self.legs]
         self._ic_hat, self._ret_std = estimate_ic_sigma(

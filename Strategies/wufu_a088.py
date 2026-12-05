@@ -47,6 +47,8 @@ logger = logging.getLogger("Strategies")
 DEFAULT_REBALANCE = "daily"
 WARMUP_DAYS = 100
 ALPHA_NAME = "alpha088"
+# 最后一行只依赖有限回看。留出停牌向前填充的余量，避免重算整段前缀。
+ALPHA_APPEND = 180
 
 
 def alpha088_wide(
@@ -130,6 +132,7 @@ class WufuAlpha088(WufuXinChun):
         self._alpha: Optional[pd.DataFrame] = (
             alpha088.copy() if alpha088 is not None else None
         )
+        self._alpha_fixed = alpha088 is not None
         self._asof = ""
 
     def score(self, ctx: DayContext) -> TargetHoldings:
@@ -138,37 +141,48 @@ class WufuAlpha088(WufuXinChun):
 
     def _ensure(self, ctx: DayContext) -> None:
         super()._ensure(ctx)
-        if self._alpha is not None:
+        if self._alpha_fixed:
             return
         store = ctx._store
         need = ("open", "high", "low", "close", "vol")
         missing = [f for f in need if f not in getattr(store, "market", {})]
+        dates = [str(d) for d in ctx.dates]
+        symbols = list(store.symbols)
         if missing:
             logger.warning("alpha088 缺行情字段 %s，当日 score 为空", missing)
-            self._alpha = pd.DataFrame(
-                np.nan, index=list(store.dates), columns=list(store.symbols)
-            )
+            self._alpha = pd.DataFrame(np.nan, index=dates, columns=symbols)
+            self._alpha_fixed = True
             return
-        dates = [str(d) for d in store.dates]
-        symbols = list(store.symbols)
+        if self._alpha is not None and list(self._alpha.index) == dates:
+            return
+        n_old = 0 if self._alpha is None else len(self._alpha.index)
+        n_new = len(dates) - n_old
+        if self._alpha is None or n_new <= 0:
+            start = 0
+        else:
+            start = max(0, len(dates) - (ALPHA_APPEND + n_new - 1))
 
         def _frame(field: str) -> pd.DataFrame:
-            return pd.DataFrame(
-                np.asarray(store.panel_for(field), dtype=np.float64),
-                index=dates,
-                columns=symbols,
-            )
+            arr = np.asarray(store.panel_for(field), dtype=np.float64)
+            return pd.DataFrame(arr[start:], index=dates[start:], columns=symbols)
 
-        logger.info("计算 ETF 截面 Alpha088，%s 日 × %s 只", len(dates), len(symbols))
-        self._alpha = alpha088_wide(
+        if start == 0:
+            logger.info("计算 ETF 截面 Alpha088，%s 日 × %s 只", len(dates), len(symbols))
+        wide = alpha088_wide(
             _frame("open"),
             _frame("high"),
             _frame("low"),
             _frame("close"),
             _frame("vol"),
         )
-        self._alpha.index = dates
-        self._alpha.columns = symbols
+        wide.index = dates[start:]
+        wide.columns = symbols
+        if self._alpha is None or n_new <= 0:
+            self._alpha = wide
+            return
+        fresh = wide.iloc[-n_new:].copy()
+        fresh.index = dates[-n_new:]
+        self._alpha = pd.concat([self._alpha, fresh], axis=0)
 
     def _metrics(
         self,

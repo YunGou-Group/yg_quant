@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Dict
+from typing import Dict, Optional
 
 import numpy as np
 import pandas as pd
@@ -26,7 +26,9 @@ logger = logging.getLogger("Strategies.style_neutralize")
 
 MIN_OBS = 40
 _CACHE = "_lgbm_style_expo"
+_CACHE_N = "_lgbm_style_expo_n"
 _CACHE_SN = "_lgbm_size_nl_expo"
+_CACHE_SN_N = "_lgbm_size_nl_expo_n"
 
 
 def neutralize_scores(
@@ -63,30 +65,52 @@ def neutralize_scores(
     return out
 
 
+def _take_rows(cached: np.ndarray, filled: int, chunk: np.ndarray) -> np.ndarray:
+    """把新行写入已有缓冲。容量不够时按倍增，不逐日复制整段历史。"""
+    need = int(filled) + int(chunk.shape[0])
+    if cached is None or int(cached.shape[0]) < need:
+        cap = need if cached is None else max(need, int(cached.shape[0]) * 2)
+        shape = (cap,) + chunk.shape[1:]
+        grown = np.full(shape, np.nan, dtype=np.float64)
+        if cached is not None and filled:
+            grown[:filled] = np.asarray(cached[:filled], dtype=np.float64)
+        cached = grown
+    cached[filled:need] = chunk
+    return cached
+
+
 def style_expo_on_store(store) -> np.ndarray:
-    """date × stock × 风格（含 NLSIZE，不含行业）。缓存在 store 上。"""
+    """date × stock × 风格（含 NLSIZE，不含行业）。缓存随可见日期延长。"""
+    n = len(store.dates)
     cached = getattr(store, _CACHE, None)
-    if cached is not None:
-        return np.asarray(cached, dtype=np.float64)
-    raw = _style_frames(store)
-    if SIZE_NAME not in raw:
-        raise ValueError("风格中性化需要 style_size（CNE5 风格因子须已入库）")
+    filled = int(getattr(store, _CACHE_N, 0) or 0)
+    if cached is not None and filled >= n:
+        return np.asarray(cached[:n], dtype=np.float64)
     dates = pd.Index([str(d) for d in store.dates])
     symbols = pd.Index([str(s) for s in store.symbols])
-    mask = pd.DataFrame(np.asarray(store.mask, dtype=bool), index=dates, columns=symbols)
-    logger.info("风格中性化组装 X_T %s 日 × %s 只", len(dates), len(symbols))
+    raw = _style_frames(store, filled, n)
+    if SIZE_NAME not in raw:
+        raise ValueError("风格中性化需要 style_size（CNE5 风格因子须已入库）")
+    mask = pd.DataFrame(
+        np.asarray(store.mask, dtype=bool)[filled:n],
+        index=dates[filled:n],
+        columns=symbols,
+    )
+    logger.info("风格中性化组装 X_T %s 日 × %s 只", n - filled, len(symbols))
     expo_mat = ExposureEngine().build(raw, mask)
-    names = [n for n in expo_mat.names if n in expo_mat.panels and not str(n).startswith("ind_")]
+    names = [name for name in expo_mat.names if name in expo_mat.panels and not str(name).startswith("ind_")]
     cols = [
-        np.asarray(expo_mat.panels[n].to_numpy(dtype=np.float64, copy=False))
-        for n in names
+        np.asarray(expo_mat.panels[name].to_numpy(dtype=np.float64, copy=True))
+        for name in names
     ]
     if not cols:
         raise ValueError("风格中性化暴露矩阵为空")
-    expo = np.stack(cols, axis=2)
+    chunk = np.stack(cols, axis=2)
+    expo = _take_rows(None if filled == 0 else cached, filled, chunk)
     setattr(store, _CACHE, expo)
+    setattr(store, _CACHE_N, n)
     logger.info("风格中性化列 %s", ",".join(names))
-    return expo
+    return np.asarray(expo[:n], dtype=np.float64)
 
 
 def extra_style_factors(existing: list[str]) -> list[str]:
@@ -95,28 +119,32 @@ def extra_style_factors(existing: list[str]) -> list[str]:
 
 
 def size_nlsize_expo_on_store(store) -> np.ndarray:
-    """date × stock × 2：股票池上标准化 Size 与 NLSIZE。缓存在 store 上。"""
+    """date × stock × 2：股票池上标准化 Size 与 NLSIZE。缓存随可见日期延长。"""
+    n = len(store.dates)
     cached = getattr(store, _CACHE_SN, None)
-    if cached is not None:
-        return np.asarray(cached, dtype=np.float64)
+    filled = int(getattr(store, _CACHE_SN_N, 0) or 0)
+    if cached is not None and filled >= n:
+        return np.asarray(cached[:n], dtype=np.float64)
     try:
-        size = np.asarray(store.panel_for(SIZE_NAME), dtype=np.float64)
+        size = np.asarray(store.panel_for(SIZE_NAME), dtype=np.float64)[:n]
     except KeyError as exc:
         raise ValueError("Size/NLSIZE 中性化需要 style_size（CNE5 风格因子须已入库）") from exc
-    mask = np.asarray(store.mask, dtype=bool)
+    mask = np.asarray(store.mask, dtype=bool)[:n]
     if size.shape != mask.shape:
         raise ValueError(f"style_size {size.shape} 与 mask {mask.shape} 不一致")
-    z = transform_style_arrays({SIZE_NAME: size}, mask)
-    expo = np.stack(
+    z = transform_style_arrays({SIZE_NAME: size[filled:n]}, mask[filled:n])
+    chunk = np.stack(
         [
             np.asarray(z[SIZE_NAME], dtype=np.float64),
             np.asarray(z[NLSIZE_NAME], dtype=np.float64),
         ],
         axis=2,
     )
+    expo = _take_rows(None if filled == 0 else cached, filled, chunk)
     setattr(store, _CACHE_SN, expo)
-    logger.info("Size+NLSIZE 中性化暴露已缓存 shape=%s", expo.shape)
-    return expo
+    setattr(store, _CACHE_SN_N, n)
+    logger.info("Size+NLSIZE 中性化暴露已缓存 shape=%s", expo[:n].shape)
+    return np.asarray(expo[:n], dtype=np.float64)
 
 
 def neutralize_panel_on_expo(
@@ -151,16 +179,19 @@ def neutralize_panel_on_expo(
     return out
 
 
-def _style_frames(store) -> Dict[str, pd.DataFrame]:
+def _style_frames(store, start: int = 0, end: Optional[int] = None) -> Dict[str, pd.DataFrame]:
     dates = pd.Index([str(d) for d in store.dates])
+    if end is None:
+        end = len(dates)
     symbols = pd.Index([str(s) for s in store.symbols])
     out: Dict[str, pd.DataFrame] = {}
+    idx = dates[start:end]
     for name in RAW_STYLE_NAMES:
         try:
             arr = np.asarray(store.panel_for(name), dtype=np.float64)
         except KeyError:
             continue
-        if arr.shape != (len(dates), len(symbols)):
+        if arr.shape[1] != len(symbols) or arr.shape[0] < end:
             continue
-        out[str(name)] = pd.DataFrame(arr, index=dates, columns=symbols)
+        out[str(name)] = pd.DataFrame(arr[start:end], index=idx, columns=symbols)
     return out

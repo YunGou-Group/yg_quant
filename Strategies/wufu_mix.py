@@ -32,6 +32,7 @@ from Strategies.wufu import (
     avg_daily_yuan,
     liquidity_threshold,
     select_targets,
+    clip_to_asof,
     step_weak_period,
     weak_vote_need,
 )
@@ -150,9 +151,10 @@ class WufuMix(WufuAlpha088):
             alpha088=alpha088,
         )
         self._leg: LegName = "mom"
-        self._mom_style_perf: Optional[pd.Series] = (
+        self._mom_full: Optional[pd.Series] = (
             None if mom_style_perf is None else pd.to_numeric(mom_style_perf, errors="coerce")
         )
+        self._mom_style_perf: Optional[pd.Series] = self._mom_full
         self._mom_style_injected = mom_style_perf is not None
 
     def score(self, ctx: DayContext) -> TargetHoldings:
@@ -171,13 +173,13 @@ class WufuMix(WufuAlpha088):
         if stopped:
             self._defense_until = ctx.asof
             logger.info("调仓 %s 止损，进入防御", ctx.asof)
-        if self._in_defense(ctx.asof, ctx._store.dates) or stopped:
+        if self._in_defense(ctx.asof, ctx.dates) or stopped:
             return self._emit(ctx, self._defensive_or_empty(ctx, universe, closes[-1]))
 
         below, above, n_valid = self._weak_counts(ctx.asof)
         need = weak_vote_need(n_valid)
         self._weak = step_weak_period(
-            self._weak, ctx.asof, ctx._store.dates, below, above, need=need
+            self._weak, ctx.asof, ctx.dates, below, above, need=need
         )
 
         desired = self._desired_leg(ctx.asof)
@@ -195,7 +197,7 @@ class WufuMix(WufuAlpha088):
             skipped = self._gate.skip(ctx)
             if skipped is not None:
                 return skipped
-            hold_days = _count_days(ctx._store.dates, self._hold_start, ctx.asof)
+            hold_days = _count_days(ctx.dates, self._hold_start, ctx.asof)
             if holdings and hold_days < MIN_HOLD_DAYS:
                 logger.info(
                     "调仓 %s 最短持仓 %s/%s，续持 %s",
@@ -244,16 +246,19 @@ class WufuMix(WufuAlpha088):
 
     def _ensure(self, ctx: DayContext) -> None:
         super()._ensure(ctx)
-        if self._mom_style_injected or self._mom_style_perf is not None:
+        if self._mom_style_injected:
+            self._mom_style_perf = clip_to_asof(self._mom_full, ctx.asof)
             return
-        try:
-            self._mom_style_perf = _load_momentum_style_perf(
-                start=str(ctx._store.dates[0]),
-                end=str(ctx._store.dates[-1]),
-            )
-        except Exception:
-            logger.exception("动量风格收益加载失败，mix 默认维持动量腿")
-            self._mom_style_perf = pd.Series(dtype="float64")
+        if self._mom_full is None:
+            try:
+                self._mom_full = _load_momentum_style_perf(
+                    start=str(ctx.dates[0]),
+                    end=None,
+                )
+            except Exception:
+                logger.exception("动量风格收益加载失败，mix 默认维持动量腿")
+                self._mom_full = pd.Series(dtype="float64")
+        self._mom_style_perf = clip_to_asof(self._mom_full, ctx.asof)
 
     def _emit(self, ctx: DayContext, targets: Sequence[str]) -> TargetHoldings:
         picks = np.asarray([self._index[s] for s in targets if s in self._index], dtype=np.int64)
@@ -276,7 +281,7 @@ class WufuMix(WufuAlpha088):
         )
 
 
-def _load_momentum_style_perf(start: str, end: str) -> pd.Series:
+def _load_momentum_style_perf(start: str, end: Optional[str]) -> pd.Series:
     from DataStore import FactorPanelLoader, MarketPanelLoader
 
     style = FactorPanelLoader().load("style_momentum", start_date=start, end_date=end)

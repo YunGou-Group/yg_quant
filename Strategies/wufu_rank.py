@@ -34,6 +34,7 @@ from Strategies.wufu import (
     WeakState,
     avg_daily_yuan,
     index_vs_ma,
+    visible_index,
     liquidity_threshold,
     momentum_score,
     step_weak_period,
@@ -250,7 +251,8 @@ class WufuRank(Strategy):
         self._names = dict(names) if names is not None else {}
         self._list_dates = dict(list_dates) if list_dates is not None else {}
         self._fund_types = dict(fund_types) if fund_types is not None else {}
-        self._index_close = dict(index_close) if index_close is not None else {}
+        self._index_full = dict(index_close) if index_close is not None else {}
+        self._index_close: Dict[str, pd.Series] = {}
         self._meta_injected = names is not None
         self._index_injected = index_close is not None
         self._ready = False
@@ -267,7 +269,7 @@ class WufuRank(Strategy):
         self._weak = step_weak_period(
             self._weak,
             ctx.asof,
-            ctx._store.dates,
+            ctx.dates,
             below,
             above,
             need=weak_vote_need(n_valid),
@@ -275,7 +277,7 @@ class WufuRank(Strategy):
         universe = ctx.universe()
         closes = np.asarray(ctx.history("close", CORR_DAYS + 1), dtype=np.float64)
         amounts = np.asarray(ctx.history("amount", LIQ_DAYS), dtype=np.float64)
-        pool = self._pool_index(ctx.asof, ctx.symbols, ctx._store.dates, universe, closes, amounts)
+        pool = self._pool_index(ctx.asof, ctx.symbols, ctx.dates, universe, closes, amounts)
         rows = self._rows(ctx.symbols, pool, closes)
         targets = select_symbols(rows, self.n, R2_THRESHOLD)
         breadth = sum(1 for row in rows if row.ann > 0.0 and row.r2 > R2_THRESHOLD)
@@ -300,28 +302,28 @@ class WufuRank(Strategy):
         )
 
     def _ensure(self, ctx: DayContext) -> None:
-        if self._ready:
-            return
-        self._index = {str(sym): i for i, sym in enumerate(ctx.symbols)}
-        if not self._meta_injected:
-            try:
-                names, listed, kinds = _load_etf_meta()
-            except Exception:
-                logger.warning("etf_basic 加载失败，候选池将为空")
-                names, listed, kinds = {}, {}, {}
-            self._names = names
-            self._list_dates = listed
-            self._fund_types = kinds
-        if not self._index_injected:
-            loader = MarketPanelLoader()
-            loaded: Dict[str, pd.Series] = {}
-            for label, symbol in WEAK_INDEXES:
+        if not self._ready:
+            self._index = {str(sym): i for i, sym in enumerate(ctx.symbols)}
+            if not self._meta_injected:
                 try:
-                    loaded[label] = loader.load_index_close(symbol)
+                    names, listed, kinds = _load_etf_meta()
                 except Exception:
-                    loaded[label] = pd.Series(dtype="float64")
-            self._index_close = loaded
-        self._ready = True
+                    logger.warning("etf_basic 加载失败，候选池将为空")
+                    names, listed, kinds = {}, {}, {}
+                self._names = names
+                self._list_dates = listed
+                self._fund_types = kinds
+            if not self._index_injected:
+                loader = MarketPanelLoader()
+                loaded: Dict[str, pd.Series] = {}
+                for label, symbol in WEAK_INDEXES:
+                    try:
+                        loaded[label] = loader.load_index_close(symbol)
+                    except Exception:
+                        loaded[label] = pd.Series(dtype="float64")
+                self._index_full = loaded
+            self._ready = True
+        self._index_close = visible_index(self._index_full, ctx.asof)
 
     def _weak_counts(self, asof: str) -> Tuple[int, int, int]:
         above = 0

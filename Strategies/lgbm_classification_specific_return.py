@@ -378,8 +378,10 @@ class LgbmClassificationSpecificReturnTopK(Strategy):
 
     def _lgbm_score(self, ctx: DayContext) -> np.ndarray:
         need = self.lookback + self.horizon
-        book = barra_book(ctx._store, self.horizon, 60, "resid", 2.0)
         t = int(ctx._t)
+        book = barra_book(
+            ctx._store, self.horizon, 60, "resid", 2.0, through=t, owner=self
+        )
         mask = _window2(ctx._store.mask, t, need)
         specific = _window2(book.label, t, need)
         signs = [sign for _, sign in self.legs]
