@@ -758,7 +758,9 @@ class StyleEngine:
         frame = self._frame(turn)
 
         def _log_roll(window: int, how: str) -> np.ndarray:
-            rolled = frame.rolling(window, min_periods=window)
+            from DailyUpdates.factor_updates.day_runtime import roll
+
+            rolled = roll(frame, window, window)
             values = rolled.sum() if how == "sum" else rolled.mean()
             raw = values.to_numpy(dtype=np.float64)
             return np.where(np.isfinite(raw) & (raw > 0), np.log(raw), np.nan)

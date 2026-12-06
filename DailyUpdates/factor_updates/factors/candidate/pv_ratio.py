@@ -10,6 +10,15 @@ import numpy as np
 import pandas as pd
 
 from DailyUpdates.factor_updates.base_factor import BaseFactor
+from DailyUpdates.factor_updates.day_runtime import pack_symbol_rows, roll, unpack_symbol_rows
+
+
+def _shift_down(values: np.ndarray) -> np.ndarray:
+    """沿时间轴下移一行。打包后的每一列是一只股票，空档不会插进窗口。"""
+    out = np.full_like(values, np.nan)
+    if values.shape[0] > 1:
+        out[1:] = values[:-1]
+    return out
 
 
 class PvRatioFactor(BaseFactor):
@@ -30,17 +39,25 @@ class PvRatioFactor(BaseFactor):
         df["trade_date"] = pd.to_datetime(df["trade_date"]).dt.strftime("%Y-%m-%d")
         df = df.sort_values(["ts_code", "trade_date"])
 
-        move = df["close"] - df["open"]
-        signed = np.sign(move) * df["vol"]
-        today = move / df["vol"]
-        past_move = move.groupby(df["ts_code"]).transform(
-            lambda s: s.rolling(10).sum().shift(1)
+        move = (df["close"] - df["open"]).to_numpy(dtype=np.float64)
+        vol = df["vol"].to_numpy(dtype=np.float64)
+        signed = np.sign(move) * vol
+        starts, ends, packed = pack_symbol_rows(
+            df["ts_code"].to_numpy(),
+            {"move": move, "signed": signed},
         )
-        past_sv = signed.groupby(df["ts_code"]).transform(
-            lambda s: s.rolling(10).sum().shift(1)
+        past_move_w = _shift_down(
+            roll(pd.DataFrame(packed["move"]), 10, 10).sum().to_numpy(dtype=np.float64)
         )
-        past = past_move / past_sv
-        df["factor_value"] = np.sign(move) * np.abs(today) / np.abs(past)
+        past_sv_w = _shift_down(
+            roll(pd.DataFrame(packed["signed"]), 10, 10).sum().to_numpy(dtype=np.float64)
+        )
+        past_move = unpack_symbol_rows(past_move_w, starts, ends)
+        past_sv = unpack_symbol_rows(past_sv_w, starts, ends)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            today = move / vol
+            past = past_move / past_sv
+            df["factor_value"] = np.sign(move) * np.abs(today) / np.abs(past)
         bad = (
             (df["vol"] <= 0)
             | (past_sv == 0)

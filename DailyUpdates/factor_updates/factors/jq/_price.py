@@ -11,6 +11,8 @@ import numpy as np
 import pandas as pd
 from numba import njit
 
+from DailyUpdates.factor_updates.day_runtime import as_fast_frame
+
 from . import _panel as panel
 
 _CACHE: Dict[int, "PriceEngine"] = {}
@@ -122,33 +124,33 @@ def _dma_apply(x: np.ndarray, alpha: np.ndarray) -> np.ndarray:
 class PriceEngine:
     def __init__(self, data: pd.DataFrame):
         frame = panel.stock_frame(data)
-        self.close = panel.to_wide(frame, "close")
-        self.open = panel.to_wide(frame, "open") if "open" in frame.columns else self.close
-        self.high = panel.to_wide(frame, "high") if "high" in frame.columns else self.close
-        self.low = panel.to_wide(frame, "low") if "low" in frame.columns else self.close
-        self.vol = panel.to_wide(frame, "vol") if "vol" in frame.columns else self.close * np.nan
+        self.close = as_fast_frame(panel.to_wide(frame, "close"))
+        self.open = as_fast_frame(panel.to_wide(frame, "open")) if "open" in frame.columns else self.close
+        self.high = as_fast_frame(panel.to_wide(frame, "high")) if "high" in frame.columns else self.close
+        self.low = as_fast_frame(panel.to_wide(frame, "low")) if "low" in frame.columns else self.close
+        self.vol = as_fast_frame(panel.to_wide(frame, "vol")) if "vol" in frame.columns else self.close * np.nan
         if "amount" in frame.columns:
-            self.amount = panel.to_wide(frame, "amount")
+            self.amount = as_fast_frame(panel.to_wide(frame, "amount"))
         else:
             self.amount = ((self.high + self.low + self.close) / 3.0) * self.vol
         turn = None
         if "turnover_rate" in frame.columns:
-            turn = panel.to_wide(frame, "turnover_rate")
+            turn = as_fast_frame(panel.to_wide(frame, "turnover_rate"))
         if "turnover_rate_f" in frame.columns:
-            raw_f = panel.to_wide(frame, "turnover_rate_f")
+            raw_f = as_fast_frame(panel.to_wide(frame, "turnover_rate_f"))
             turn = raw_f if turn is None else turn.fillna(raw_f)
         self.turn = turn if turn is not None else self.vol * np.nan
         self.pre_close = (
-            panel.to_wide(frame, "pre_close") if "pre_close" in frame.columns else None
+            as_fast_frame(panel.to_wide(frame, "pre_close")) if "pre_close" in frame.columns else None
         )
         self.up_limit = (
-            panel.to_wide(frame, "up_limit") if "up_limit" in frame.columns else None
+            as_fast_frame(panel.to_wide(frame, "up_limit")) if "up_limit" in frame.columns else None
         )
         self.down_limit = (
-            panel.to_wide(frame, "down_limit") if "down_limit" in frame.columns else None
+            as_fast_frame(panel.to_wide(frame, "down_limit")) if "down_limit" in frame.columns else None
         )
         self.circ_mv = (
-            panel.to_wide(frame, "circ_mv") if "circ_mv" in frame.columns else None
+            as_fast_frame(panel.to_wide(frame, "circ_mv")) if "circ_mv" in frame.columns else None
         )
         self.ret = self.close.pct_change()
         self._memo_lock = threading.RLock()
@@ -173,7 +175,7 @@ class PriceEngine:
         return self.close * np.nan
 
     def _wrap(self, arr: np.ndarray) -> pd.DataFrame:
-        return pd.DataFrame(arr, index=self.close.index, columns=self.close.columns)
+        return as_fast_frame(pd.DataFrame(arr, index=self.close.index, columns=self.close.columns))
 
     def _cached_op(self, kind: str, source: pd.DataFrame, window: int, fn):
         key = (kind, id(source), int(window))

@@ -10,6 +10,8 @@ from typing import Dict, Optional
 import numpy as np
 import pandas as pd
 
+from DailyUpdates.factor_updates.day_runtime import roll
+
 from DailyUpdates.factor_updates.base_factor import BaseFactor
 from DailyUpdates.factor_updates.factors._shared_panel import (
     stock_frame,

@@ -6,13 +6,14 @@ from __future__ import annotations
 
 from typing import List, Optional
 
-import numpy as np
 import pandas as pd
 
 from DailyUpdates.factor_updates.base_factor import BaseFactor
-
-# u∈[-1,1] 时 sinh 两端更陡且有界；1.5 时 |x|≤sinh(1.5)≈2.13
-_SINH_K = 1.5
+from DailyUpdates.factor_updates.day_runtime import (
+    pack_symbol_rows,
+    scan_vol_rel_ma5,
+    unpack_symbol_rows,
+)
 
 
 class VolRelMa5Factor(BaseFactor):
@@ -32,18 +33,12 @@ class VolRelMa5Factor(BaseFactor):
         df = data[["ts_code", "trade_date", "vol", "close"]].copy()
         df["trade_date"] = pd.to_datetime(df["trade_date"]).dt.strftime("%Y-%m-%d")
         df = df.sort_values(["ts_code", "trade_date"])
-
-        g_vol = df.groupby("ts_code")["vol"]
-        g_close = df.groupby("ts_code")["close"]
-        ma3 = g_vol.transform(lambda s: s.rolling(3).mean())
-        ma20 = g_vol.transform(lambda s: s.shift(3).rolling(20).mean())
-        lo = g_close.transform(lambda s: s.rolling(100).min())
-        hi = g_close.transform(lambda s: s.rolling(100).max())
-        span = hi - lo
-        u = 2.0 * (df["close"] - lo) / span - 1.0
-        x = np.sinh(_SINH_K * u).where(span > 0)
-
-        df["factor_value"] = (ma3 / ma20) * (-x)
+        starts, ends, packed = pack_symbol_rows(
+            df["ts_code"].to_numpy(),
+            {"vol": df["vol"].to_numpy(), "close": df["close"].to_numpy()},
+        )
+        scanned = scan_vol_rel_ma5(packed["vol"], packed["close"])
+        df["factor_value"] = unpack_symbol_rows(scanned, starts, ends)
 
         out = df[["ts_code", "trade_date", "factor_value"]].dropna()
         if start_date:

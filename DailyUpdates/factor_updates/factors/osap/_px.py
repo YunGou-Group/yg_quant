@@ -7,6 +7,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from DailyUpdates.factor_updates.day_runtime import roll
+
 from ._common import merge_asof_by_code
 
 _TREND_WINDOWS = (3, 5, 10, 20, 50, 100, 200)
@@ -45,12 +47,12 @@ def on_calendar(monthly: pd.DataFrame, index: pd.Index) -> pd.DataFrame:
 
 def trailing_return(monthly: pd.DataFrame, start_lag: int, end_lag: int) -> pd.DataFrame:
     width = start_lag - end_lag + 1
-    logged = np.log1p(monthly).shift(end_lag).rolling(width, min_periods=width).sum()
+    logged = roll(np.log1p(monthly).shift(end_lag), width, width).sum()
     return np.expm1(logged)
 
 
 def compound(monthly: pd.DataFrame, months: int) -> pd.DataFrame:
-    return np.expm1(np.log1p(monthly).rolling(months, min_periods=months).sum())
+    return np.expm1(roll(np.log1p(monthly), months, months).sum())
 
 
 def market_return(ret: pd.DataFrame, mv: pd.DataFrame) -> pd.Series:
@@ -108,7 +110,7 @@ def payout_yield(dv: pd.DataFrame) -> pd.DataFrame:
 
 
 def high_52(close: pd.DataFrame, high: pd.DataFrame) -> pd.DataFrame:
-    peak = high.rolling(252, min_periods=200).max()
+    peak = roll(high, 252, 200).max()
     return (close / peak).where(peak > 0)
 
 
@@ -186,7 +188,7 @@ def intangible(monthly: pd.DataFrame, ratio: pd.DataFrame) -> pd.DataFrame:
     five = compound(monthly, 60)
     log_now = np.log(level.where(level > 0))
     log_then = log_now.shift(60)
-    change = log_now - log_then + np.log1p(monthly).rolling(60, min_periods=60).sum()
+    change = log_now - log_then + roll(np.log1p(monthly), 60, 60).sum()
     out = pd.DataFrame(np.nan, index=monthly.index, columns=monthly.columns)
     y_all = five
     for stamp in monthly.index:
@@ -238,8 +240,9 @@ def residual_momentum(monthly: pd.DataFrame, styles: pd.DataFrame) -> pd.DataFra
             fitted = x[last] @ beta
             resid[last] = np.where(np.isfinite(beta).all(axis=0), y[last] - fitted, np.nan)
     residual = pd.DataFrame(resid, index=monthly.index, columns=monthly.columns)
-    mean = residual.shift(1).rolling(11, min_periods=8).mean()
-    scale = residual.shift(1).rolling(11, min_periods=8).std()
+    lagged = residual.shift(1)
+    mean = roll(lagged, 11, 8).mean()
+    scale = roll(lagged, 11, 8).std()
     return mean / scale
 
 
@@ -388,7 +391,7 @@ def trend_factor(close: pd.DataFrame, monthly: pd.DataFrame) -> pd.DataFrame:
     period = pd.to_datetime(close.index).to_period("M")
     signals = []
     for window in _TREND_WINDOWS:
-        ratio = close / close.rolling(window, min_periods=window).mean() - 1.0
+        ratio = close / roll(close, window, window).mean() - 1.0
         last = ratio.groupby(period).last()
         ends = month_ends(close.index)
         last.index = pd.to_datetime(ends.reindex(last.index).to_numpy())

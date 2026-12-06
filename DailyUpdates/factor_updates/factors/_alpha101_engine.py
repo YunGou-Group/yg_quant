@@ -27,6 +27,8 @@ import numpy as np
 import pandas as pd
 from numba import njit, prange
 
+from DailyUpdates.factor_updates.day_runtime import roll
+
 logger = logging.getLogger("Alpha101.engine")
 
 _DB_PATH: Optional[str] = None
@@ -77,23 +79,23 @@ def _from_float2d(values, index, columns, single):
 
 
 def ts_sum(df, window=10):
-    return df.rolling(_window(window), min_periods=1).sum()
+    return roll(df, _window(window), 1).sum()
 
 
 def sma(df, window=10):
-    return df.rolling(_window(window), min_periods=1).mean()
+    return roll(df, _window(window), 1).mean()
 
 
 def stddev(df, window=10):
-    return df.rolling(_window(window), min_periods=1).std()
+    return roll(df, _window(window), 1).std()
 
 
 def correlation(x, y, window=10):
-    return x.rolling(_window(window)).corr(y)
+    return roll(x, _window(window)).corr(y)
 
 
 def covariance(x, y, window=10):
-    return x.rolling(_window(window)).cov(y)
+    return roll(x, _window(window)).cov(y)
 
 
 @njit(cache=True, parallel=True)
@@ -234,11 +236,11 @@ def product(df, window=10):
 
 
 def ts_min(df, window=10):
-    return df.rolling(_window(window), min_periods=1).min()
+    return roll(df, _window(window), 1).min()
 
 
 def ts_max(df, window=10):
-    return df.rolling(_window(window), min_periods=1).max()
+    return roll(df, _window(window), 1).max()
 
 
 def delta(df, period=1):
