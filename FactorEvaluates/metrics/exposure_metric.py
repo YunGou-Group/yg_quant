@@ -46,7 +46,7 @@ class ExposureMetric(BaseMetric):
     dimension = "风格暴露"
     description = (
         "因子当日截面 z-score 对 X_T（风格 + NLSIZE + 申万一级哑变量）回归的 β_t。"
-        "β 是因子 1σ 对风格 1σ，跨因子可比；行业只汇总，不逐个展开"
+        "标准化 β 按实际样本的风格标准差换算。它衡量控制其他变量后的敏感度，受共线性影响。"
     )
     cost = "panel"
     produces = ("factor_pure", "style_betas")
@@ -98,7 +98,7 @@ class ExposureMetric(BaseMetric):
                 "ma_abs_top_industry",
                 "风格暴露",
                 "|maβ| 主行业",
-                "主行业均线绝对值，和风格 |maβ| 同一量纲",
+                "相对基准行业的条件差异，不能和连续风格系数直接比大小",
             ),
             FieldDoc(
                 "beta_window",
@@ -108,12 +108,14 @@ class ExposureMetric(BaseMetric):
             ),
         ]
         for key, label in STYLE_LABELS.items():
+            docs.append(FieldDoc(f"mean_abs_std_{key}", "风格暴露", f"标准化 |β| {label}",
+                                 "逐日 β 乘实际回归样本的风格标准差，再取绝对值均值。行业不参与比较。"))
             docs.append(
                 FieldDoc(
                     f"mean_abs_{key}",
                     "风格暴露",
                     f"|β| {label}",
-                    f"标准化后日度 |β| 平均；约 0.3 表示主要贴{label}，跨因子可比",
+                    f"全池风格单位下的日度 |β| 平均，控制其他风格及行业",
                 )
             )
             docs.append(
@@ -121,7 +123,7 @@ class ExposureMetric(BaseMetric):
                     f"ma_abs_{key}",
                     "风格暴露",
                     f"|maβ| {label}",
-                    f"标准化 β 均线绝对值的平均，比日频 |β| 更稳，用来排主风险腿",
+                    f"原始回归系数的滚动均值绝对值再取平均",
                 )
             )
             docs.append(
@@ -140,10 +142,12 @@ class ExposureMetric(BaseMetric):
             raise ValueError("exposure 需要 style_exposures，请由 ExposureEngine 在评估前组 X_T")
         min_obs = int(params.get("min_obs", 20))
         window = int(params.get("beta_window", 20))
+        standardized = {}
         resid, betas = ExposureEngine(min_obs=min_obs).regress(
             ctx.masked_factor(),
             exposures,
             mask=ctx.universe_mask,
+            standardized=standardized,
             min_obs=min_obs,
         )
         ctx.intermediates["factor_pure"] = resid
@@ -174,6 +178,10 @@ class ExposureMetric(BaseMetric):
             values = pd.to_numeric(betas[col], errors="coerce")
             rolled = values.rolling(window=window, min_periods=window).mean()
             if not is_industry_col(col):
+                adjusted = standardized[col]
+                series[f"std_beta_{col}"] = adjusted
+                series[f"ma_std_beta_{col}"] = adjusted.rolling(window).mean()
+                scalars[f"mean_abs_std_{col}"] = adjusted.abs().mean()
                 series[f"beta_{col}"] = values
                 series[f"ma_beta_{col}"] = rolled
             clean = values.dropna()
@@ -217,11 +225,19 @@ class ExposureMetric(BaseMetric):
         out = {}
         if x is None or not len(names):
             return out
-        min_obs = int(params.get("min_obs", batch_ctx.min_obs))
-        beta, resid = ExposureEngine.regress_matrix_day(f, x, min_obs=min_obs)
+        min_obs = int(params.get("model_min_obs", params.get("min_obs", batch_ctx.min_obs)))
+        adjusted = np.full((len(names), p), np.nan)
+        beta, resid = ExposureEngine.regress_matrix_day(f, x, min_obs=min_obs, standardized=adjusted)
         batch_ctx.intermediates["factor_pure"] = resid
         for i, name in enumerate(names):
             if i >= beta.shape[0]:
                 break
             out[f"beta_{name}"] = beta[i]
+            if name != "intercept" and not is_industry_col(name):
+                out[f"std_beta_{name}"] = adjusted[i]
         return out
+
+    def compute_crossday(self, arrays, params):
+        window = int(params.get("beta_window", 20))
+        return {f"ma_{key}": pd.DataFrame(values).rolling(window).mean().to_numpy(dtype=np.float32)
+                for key, values in arrays.items() if key.startswith("std_beta_")}

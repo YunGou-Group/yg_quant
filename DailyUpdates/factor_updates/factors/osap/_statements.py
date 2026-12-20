@@ -119,7 +119,7 @@ def prepare_panel(statements: Dict[str, pd.DataFrame]) -> pd.DataFrame:
     frame = _outer_merge(income, balance, cash)
     if frame.empty:
         return frame
-    frame = _derive(frame)
+    frame = _derive(_vintages(frame))
     frame = _attach_year_lags(frame, _LEVELS + _FLOWS, 1, "_l1")
     frame = _attach_year_lags(frame, ("rev", "inv", "xsga", "at", "debt", "eq"), 2, "_l2")
     frame = _attach_year_lags(frame, ("debt",), 5, "_l5")
@@ -149,10 +149,10 @@ def _clean_table(
         work = work.rename(columns={"symbol": "ts_code"})
     if "ts_code" not in work.columns or "end_date" not in work.columns:
         return pd.DataFrame()
-    work = _prefer_consolidated(work)
     work["ts_code"] = work["ts_code"].astype(str)
     work["end_date"] = to_datetime(work["end_date"])
     work["ann_date"] = to_datetime(work["ann_date"]) if "ann_date" in work.columns else pd.NaT
+    work = _prefer_consolidated(work)
     if "update_flag" not in work.columns:
         work["update_flag"] = ""
     work["update_flag"] = work["update_flag"].astype(str)
@@ -165,7 +165,7 @@ def _clean_table(
     work = work.sort_values(
         ["ts_code", "end_date", "ann_date", "update_flag"], kind="mergesort"
     )
-    work = work.drop_duplicates(["ts_code", "end_date"], keep="last")
+    work = work.dropna(subset=["ann_date"]).drop_duplicates(["ts_code", "end_date", "ann_date"], keep="last")
     work = work.rename(columns={"ann_date": ann_name})
     return work.drop(columns=["update_flag"])
 
@@ -173,20 +173,69 @@ def _clean_table(
 def _outer_merge(
     income: pd.DataFrame, balance: pd.DataFrame, cash: pd.DataFrame
 ) -> pd.DataFrame:
-    frame = None
-    for part in (income, balance, cash):
-        if part.empty:
-            continue
-        frame = part if frame is None else frame.merge(
-            part, on=["ts_code", "end_date"], how="outer"
-        )
-    if frame is None or frame.empty:
+    # Carry table row identities, never mix future versions or fill a revised
+    # null field with an older value.
+    keys = ["ts_code", "end_date", "ann_date"]
+    parts = [part.rename(columns={name: "ann_date"}) for part, name in
+             ((income, "inc"), (balance, "bs"), (cash, "cf")) if not part.empty]
+    if not parts:
         return pd.DataFrame()
-    anns = [name for name in ("inc", "bs", "cf") if name in frame.columns]
-    frame["ann_date"] = frame[anns].max(axis=1)
+    frame = pd.concat([part[keys] for part in parts]).drop_duplicates().sort_values(keys)
+    frame = frame.reset_index(drop=True)
+    index = pd.MultiIndex.from_frame(frame)
+    for part in parts:
+        indexed = part.set_index(keys)
+        rows = pd.Series(np.arange(len(indexed)), index=indexed.index).reindex(index)
+        rows = rows.groupby(level=[0, 1], sort=False).ffill()
+        values = indexed.reset_index(drop=True).reindex(rows.to_numpy()).reset_index(drop=True)
+        frame = pd.concat([frame, values], axis=1)
     frame["annual"] = frame["end_date"].dt.month.eq(12) & frame["end_date"].dt.day.eq(31)
     frame["year"] = frame["end_date"].dt.year
     return frame
+
+
+def _vintages(frame: pd.DataFrame) -> pd.DataFrame:
+    """Split each symbol history only on a revision or out-of-order filing.
+
+    In-order appends share a vectorized history. A correction starts a fresh
+    history with the latest visible version of each period. Earlier rows supply
+    lags only. Recompute every affected later period on the correction date.
+    """
+    frame = frame.sort_values(["ts_code", "ann_date", "end_date"]).reset_index(drop=True)
+    frame["_symbol"] = frame["ts_code"]
+    frame["_emit"] = True
+    ends = frame.end_date.astype("int64")
+    high = ends.groupby(frame.ts_code).cummax()
+    dirty = ends <= high.groupby(frame.ts_code).shift()
+    if not dirty.any():
+        return frame
+    changed = frame.ts_code.isin(frame.ts_code[dirty])
+    days = frame.ann_date.to_numpy()
+    periods = ends.to_numpy()
+    rows, labels, dates, emit = [], [], [], []
+    for symbol, group in frame.loc[changed].groupby("ts_code", sort=False):
+        state = {}
+        latest = -1
+        version = 0
+        indices = group.index.to_numpy()
+        for batch in np.split(indices, np.flatnonzero(np.diff(days[indices]).astype("int64")) + 1):
+            first = periods[batch[0]]
+            for i in batch:
+                state[periods[i]] = i
+            rewrite = first <= latest
+            if rewrite:
+                version += 1
+            latest = max(latest, periods[batch[-1]])
+            for i in (state.values() if rewrite else batch):
+                rows.append(i)
+                labels.append(f"{symbol}#{version}")
+                dates.append(days[batch[0]])
+                emit.append(periods[i] >= first)
+    replay = frame.iloc[rows].copy()
+    replay["ts_code"] = labels
+    replay["ann_date"] = dates
+    replay["_emit"] = emit
+    return pd.concat([frame.loc[~changed], replay], ignore_index=True)
 
 
 def _derive(frame: pd.DataFrame) -> pd.DataFrame:

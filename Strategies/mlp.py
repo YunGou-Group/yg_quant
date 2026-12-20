@@ -20,6 +20,8 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from DataStore.returns import training_window, price_return
+
 from StrategyEngine.allocators import Allocator, EqualWeight
 from StrategyEngine.context import DayContext
 from StrategyEngine.holdings import TargetHoldings
@@ -112,9 +114,7 @@ def _mean_rank_ic(
         j = i + int(horizon)
         c0 = close[i]
         c1 = close[j]
-        with np.errstate(invalid="ignore", divide="ignore"):
-            y = c1 / c0 - 1.0
-        y = np.where(np.isfinite(c0) & (c0 > 0) & np.isfinite(c1) & (c1 > 0), y, np.nan)
+        y = price_return(c0, c1)
         uni = mask[i]
         for k, panel in enumerate(factor_hist):
             z = cross_section_z(np.asarray(panel[i], dtype=np.float64), uni)
@@ -170,11 +170,7 @@ def stack_mlp_xy(
         j = i + int(horizon)
         c0 = close[i]
         c1 = close[j]
-        with np.errstate(invalid="ignore", divide="ignore"):
-            raw_y = c1 / c0 - 1.0
-        raw_y = np.where(
-            np.isfinite(c0) & (c0 > 0) & np.isfinite(c1) & (c1 > 0), raw_y, np.nan
-        )
+        raw_y = price_return(c0, c1)
         uni = mask[i]
         y = cross_section_z(raw_y, uni)
         x = _feature_z(factor_hist, signs, uni, i)
@@ -474,8 +470,7 @@ class MlpTopK(Strategy):
         return int(t) - int(self._fitted_t) >= int(self.refit)
 
     def _mlp_score(self, ctx: DayContext) -> np.ndarray:
-        need = self.lookback + self.horizon
-        close = ctx.history("close", need)
+        need, entry_prices = training_window(ctx, self.lookback, self.horizon, refit=self._need_refit(ctx._t))
         mask = ctx.mask_history(need)
         names = [name for name, _ in self.legs]
         signs = [sign for _, sign in self.legs]
@@ -486,7 +481,7 @@ class MlpTopK(Strategy):
                 factor_hist,
                 names,
                 signs,
-                close,
+                entry_prices,
                 mask,
                 lookback=self.lookback,
                 horizon=self.horizon,
@@ -499,6 +494,8 @@ class MlpTopK(Strategy):
                 self._fitted_t = int(ctx._t)
                 self.last_model = fitted.model
                 self.last_picked = list(fitted.names)
+            else:
+                ctx.model_fallback = "reuse_previous_model" if self._fit is not None else "fit_unavailable"
         if self._fit is None:
             score = equal_weight_scores(
                 [np.asarray(p)[-1] for p in factor_hist], signs, today_uni
@@ -523,10 +520,7 @@ class MlpTopK(Strategy):
         ranked = np.where(tradable, values, -np.inf)
         k = int(min(self.n, int(tradable.sum())))
         if k <= 0:
-            weights = np.zeros(len(ctx.symbols))
-            return self._gate.remember(
-                TargetHoldings.from_array(ctx.asof, ctx.execute_on, ctx.symbols, weights)
-            )
+            return self._gate.missing(ctx)
         pick = np.argpartition(ranked, -k)[-k:]
         pick = pick[tradable[pick]]
         weights = self.allocator.size(ctx, pick)

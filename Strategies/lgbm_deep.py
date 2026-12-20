@@ -19,6 +19,10 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from Strategies._rank_sampling import sample_group
+
+from DataStore.returns import training_window, price_return
+
 from StrategyEngine.allocators import Allocator, EqualWeight
 from StrategyEngine.context import DayContext
 from StrategyEngine.holdings import TargetHoldings
@@ -34,7 +38,7 @@ DEFAULT_HORIZON = 20
 DEFAULT_REFIT = 20
 DEFAULT_MIN_ROWS = 400
 DEFAULT_SMOOTH = 0.50
-MAX_GROUP = 512
+MAX_GROUP = 0
 MAX_GROUPS = 80
 MIN_GROUPS = 12
 N_GRADES = 6
@@ -55,7 +59,7 @@ _LGB_DEEP_PARAMS = {
     "reg_lambda": 3.0,
     "reg_alpha": 0.1,
     "random_state": 42,
-    "n_jobs": 1,
+    "n_jobs": 4,
     "verbosity": -1,
 }
 
@@ -70,39 +74,6 @@ def _try_lightgbm():
 
 def _day_stride(horizon: int) -> int:
     return max(1, int(horizon) // 4)
-
-
-def _relevance_from_returns(y: np.ndarray, n_grades: int = N_GRADES) -> np.ndarray:
-    y = np.asarray(y, dtype=np.float64)
-    n = int(y.shape[0])
-    if n == 0:
-        return np.empty(0, dtype=np.int32)
-    order = np.argsort(y, kind="mergesort")
-    ranks = np.empty(n, dtype=np.float64)
-    ranks[order] = np.arange(n, dtype=np.float64)
-    grades = np.floor(ranks * int(n_grades) / n).astype(np.int32)
-    return np.clip(grades, 0, int(n_grades) - 1)
-
-
-def _cap_group(
-    x: np.ndarray, y: np.ndarray, max_n: int, rng: np.random.Generator
-) -> Tuple[np.ndarray, np.ndarray]:
-    n = int(y.shape[0])
-    grades = _relevance_from_returns(y)
-    if n <= max_n:
-        return x, grades
-    prefer = np.where(np.isin(grades, np.asarray(KEEP_GRADES, dtype=np.int32)))[0]
-    keep = np.unique(prefer)
-    if int(keep.size) > max_n:
-        keep = rng.choice(keep, size=int(max_n), replace=False)
-    else:
-        rest = np.setdiff1d(np.arange(n), keep, assume_unique=False)
-        need = int(max_n) - int(keep.size)
-        if need > 0 and rest.size > 0:
-            pick = rng.choice(rest, size=min(need, int(rest.size)), replace=False)
-            keep = np.concatenate([keep, pick])
-    keep.sort()
-    return x[keep], grades[keep]
 
 
 def _stack_realized_xy(
@@ -124,13 +95,11 @@ def _stack_realized_xy(
     groups: List[int] = []
     last = int(lookback) - 1
     i = last
-    while i >= 0:
+    while i >= 0 and len(xs) < MAX_GROUPS:
         j = i + int(horizon)
         c0 = close[i]
         c1 = close[j]
-        with np.errstate(invalid="ignore", divide="ignore"):
-            y = c1 / c0 - 1.0
-        y = np.where(np.isfinite(c0) & (c0 > 0) & np.isfinite(c1) & (c1 > 0), y, np.nan)
+        y = price_return(c0, c1)
         uni = mask[i]
         cols = []
         for panel, sign in zip(factor_hist, signs):
@@ -141,7 +110,8 @@ def _stack_realized_xy(
         if int(row_ok.sum()) < 8:
             i -= step
             continue
-        xx, yy = _cap_group(x[row_ok], y[row_ok], MAX_GROUP, rng)
+        xx, yy = sample_group(x[row_ok], y[row_ok], MAX_GROUP, rng,
+                              n_grades=N_GRADES, preferred=KEEP_GRADES)
         xs.append(xx)
         ys.append(yy)
         groups.append(int(yy.shape[0]))
@@ -153,10 +123,6 @@ def _stack_realized_xy(
             np.empty(0, dtype=np.int32),
             np.empty(0, dtype=np.int32),
         )
-    if len(xs) > MAX_GROUPS:
-        xs = xs[:MAX_GROUPS]
-        ys = ys[:MAX_GROUPS]
-        groups = groups[:MAX_GROUPS]
     return np.vstack(xs), np.concatenate(ys), np.asarray(groups, dtype=np.int32)
 
 
@@ -367,8 +333,7 @@ class LgbmDeepTopK(Strategy):
         return int(t) - int(self._fitted_t) >= int(self.refit)
 
     def _lgbm_score(self, ctx: DayContext) -> np.ndarray:
-        need = self.lookback + self.horizon
-        close = ctx.history("close", need)
+        need, entry_prices = training_window(ctx, self.lookback, self.horizon, refit=self._need_refit(ctx._t))
         mask = ctx.mask_history(need)
         signs = [sign for _, sign in self.legs]
         factor_hist = [ctx.history(name, need) for name, _ in self.legs]
@@ -376,7 +341,7 @@ class LgbmDeepTopK(Strategy):
         score, fitted = combine_scores_lgbm_deep(
             factor_hist,
             signs,
-            close,
+            entry_prices,
             mask,
             lookback=self.lookback,
             horizon=self.horizon,
@@ -385,6 +350,8 @@ class LgbmDeepTopK(Strategy):
             model=reuse,
         )
         if self._need_refit(ctx._t):
+            if fitted is None:
+                ctx.model_fallback = "reuse_previous_model" if self.last_model is not None else "fit_unavailable"
             if fitted is not None:
                 self.last_model = fitted
                 self._fitted_t = int(ctx._t)
@@ -392,7 +359,7 @@ class LgbmDeepTopK(Strategy):
                 score, _ = combine_scores_lgbm_deep(
                     factor_hist,
                     signs,
-                    close,
+                    entry_prices,
                     mask,
                     lookback=self.lookback,
                     horizon=self.horizon,
@@ -420,10 +387,7 @@ class LgbmDeepTopK(Strategy):
         ranked = np.where(tradable, values, -np.inf)
         k = int(min(self.n, int(tradable.sum())))
         if k <= 0:
-            weights = np.zeros(len(ctx.symbols))
-            return self._gate.remember(
-                TargetHoldings.from_array(ctx.asof, ctx.execute_on, ctx.symbols, weights)
-            )
+            return self._gate.missing(ctx)
         pick = np.argpartition(ranked, -k)[-k:]
         pick = pick[tradable[pick]]
         weights = self.allocator.size(ctx, pick)

@@ -8,7 +8,7 @@ import logging
 import threading
 import time
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Literal
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict
@@ -40,6 +40,7 @@ class BacktestRequest(BaseModel):
     tc_rate: float = 0.001
     tail_confidence: float = 0.95
     mu_model: str = "geometric"
+    delist_mode: Literal["zero", "last_price"] = "zero"
     cash: float = 1_000_000.0
     commission: Optional[float] = None
     stamp: Optional[float] = None
@@ -71,6 +72,7 @@ def register(app: FastAPI, state: WebState) -> None:
     @app.post("/api/backtest/run")
     def start_run(body: BacktestRequest) -> Dict[str, Any]:
         payload = body.model_dump() if hasattr(body, "model_dump") else body.dict()
+        payload.pop("out", None)  # Web runs always use the managed snapshot directory.
         job_id = uuid.uuid4().hex[:12]
         try:
             state.open_job(
@@ -155,7 +157,7 @@ def _run_job(state: WebState, job_id: str, payload: Dict[str, Any]) -> None:
             state.set_job(job_id, status="running", progress={"phase": phase})
 
         with state.backtest_lock:
-            result = run_backtest(payload, save=bool(payload.get("save", True)), progress=progress)
+            result = dict(run_backtest(payload, save=bool(payload.get("save", True)), progress=progress))
         elapsed = time.perf_counter() - started
         say(f"回测完成 job={job_id} 用时 {elapsed:.1f}s")
         state.set_job(

@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 import numpy as np
 import pandas as pd
 
+from DataStore.financial_pit import financial_dates
 from Universes.names import NameHistory
 from Universes.rules import is_restricted_name
 
@@ -217,14 +218,15 @@ class SmallCapStrategy(Strategy):
             self._ratio_hist.append((ctx.asof, ratios))
         top = self._top_industry(ratios)
         if top is None:
-            logger.info("调仓 %s 无优势行业（MA20 广度为空）", ctx.asof)
-            return self._finish_rebalance(ctx, np.zeros(len(ctx.symbols)), signal_only)
+            return TargetHoldings.hold(ctx, "missing_industry_breadth", weights=self._held)
         if top in TROUBLE_MAKER_INDUSTRIES:
             logger.info("调仓 %s 搅屎棍空仓 行业=%s", ctx.asof, top)
             return self._finish_rebalance(ctx, np.zeros(len(ctx.symbols)), signal_only)
         if self.anti_tail and self._anti_tail_hit(top):
             logger.info("调仓 %s 防尾声空仓 行业=%s", ctx.asof, top)
             return self._finish_rebalance(ctx, np.zeros(len(ctx.symbols)), signal_only)
+        if not np.isfinite(ctx.market("total_mv")[ctx.universe()]).any():
+            return TargetHoldings.hold(ctx, "missing_total_mv", weights=self._held)
         picks = self._pick(ctx)
         if picks.size == 0:
             logger.info("调仓 %s 无标的 行业=%s %s", ctx.asof, top, self._data.industry_name.get(top, ""))
@@ -294,7 +296,13 @@ class SmallCapStrategy(Strategy):
                 self._fin_roe.append(None)
                 self._fin_roa.append(None)
                 continue
-            ordered = sorted(rows, key=lambda r: (r.ann, r.end or "", 0 if str(r.flag) == "1" else 1))
+            ordered = []
+            # The loader orders reports once. Also accept user-supplied unsorted histories.
+            if any(a.ann > b.ann for a, b in zip(rows, rows[1:])):
+                rows = sorted(rows, key=lambda r: (r.ann, r.end, r.flag))
+            for row in rows:
+                if not ordered or (row.end or "") >= (ordered[-1].end or ""):
+                    ordered.append(row)
             self._fin_ann.append(
                 np.array([int(r.ann.replace("-", "")[:8]) for r in ordered], dtype=np.int64)
             )
@@ -387,11 +395,7 @@ class SmallCapStrategy(Strategy):
         steps.append(("成分", int(live.sum())))
         live = live & self._financial_ok(ctx.asof, ctx.symbols)
         steps.append(("财务", int(live.sum())))
-        try:
-            mv = ctx.market("total_mv")
-        except KeyError:
-            logger.info("调仓 %s 无市值字段", ctx.asof)
-            return np.zeros(0, dtype=int)
+        mv = ctx.market("total_mv")
         live = live & np.isfinite(mv) & (mv > 0)
         steps.append(("市值", int(live.sum())))
         idx = np.flatnonzero(live)
@@ -474,11 +478,9 @@ class SmallCapStrategy(Strategy):
         for i, anns in enumerate(self._fin_ann):
             if anns is None or anns.size == 0:
                 continue
-            j = int(np.searchsorted(anns, asof_i, side="right")) - 1
+            j = int(np.searchsorted(anns, asof_i, side="left")) - 1
             if j < 0:
                 continue
-            latest = int(anns[j])
-            j = int(np.searchsorted(anns, latest, side="right")) - 1
             roe = float(self._fin_roe[i][j])
             roa = float(self._fin_roa[i][j])
             if not np.isfinite(roe) or not np.isfinite(roa):
@@ -542,8 +544,11 @@ def load_small_cap_data(
     except Exception:
         logger.warning("小市值：namechange 加载失败，跳过历史简称", exc_info=True)
     try:
-        fin = storage.read_financial_indicator()
+        fin = storage.read_financial_indicator(
+            fields=("symbol", "ann_date", "end_date", "update_flag", "roe", "roa")
+        )
         data.financial = _index_financial(fin)
+        del fin
     except Exception:
         logger.warning("小市值：财务加载失败", exc_info=True)
     try:
@@ -574,13 +579,13 @@ def _index_financial(frame: Optional[pd.DataFrame]) -> Dict[str, List[FinRow]]:
     out: Dict[str, List[FinRow]] = {}
     if frame is None or frame.empty:
         return out
-    work = frame.copy()
+    work = frame.copy(deep=False)
     if "roe" not in work.columns or "roa" not in work.columns:
         return out
     work["symbol"] = work["symbol"].astype(str)
-    work["ann_date"] = pd.to_datetime(work["ann_date"], errors="coerce").dt.strftime("%Y-%m-%d")
+    work["ann_date"] = financial_dates(work["ann_date"]).dt.strftime("%Y-%m-%d")
     if "end_date" in work.columns:
-        work["end_date"] = pd.to_datetime(work["end_date"], errors="coerce").dt.strftime("%Y-%m-%d")
+        work["end_date"] = financial_dates(work["end_date"]).dt.strftime("%Y-%m-%d").fillna("")
     else:
         work["end_date"] = ""
     if "update_flag" not in work.columns:
@@ -606,24 +611,8 @@ def _index_financial(frame: Optional[pd.DataFrame]) -> Dict[str, List[FinRow]]:
 def _latest_fin(rows: Optional[List[FinRow]], asof: str) -> Optional[FinRow]:
     if not rows:
         return None
-    best: Optional[FinRow] = None
-    best_key = None
-    asof_dt = _parse_day(asof)
-    for row in rows:
-        if not row.ann or row.ann > asof:
-            continue
-        ann_dt = _parse_day(row.ann)
-        if asof_dt is None or ann_dt is None:
-            days = 10**9
-        else:
-            days = (asof_dt - ann_dt).days
-        flag_rank = 0 if str(row.flag) == "1" else 1
-        end_i = _asof_int(row.end) or 0
-        key = (days, flag_rank, -end_i)
-        if best_key is None or key < best_key:
-            best_key = key
-            best = row
-    return best
+    return max((row for row in rows if row.ann and row.ann < asof),
+               key=lambda row: (row.end or "", row.ann, str(row.flag)), default=None)
 
 
 def _constituent_snap(frame: Optional[pd.DataFrame]) -> Dict[str, Set[str]]:

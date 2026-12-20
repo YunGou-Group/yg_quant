@@ -48,10 +48,10 @@ def _tushare_error_text(exc: BaseException) -> str:
 
 def _is_non_retryable_tushare_error(exc: BaseException) -> bool:
     """参数/权限类错误重试没有意义。"""
-    text = _tushare_error_text(exc)
+    text = _tushare_error_text(exc).lower()
     return any(
         token in text
-        for token in ("必填参数", "参数错误", "没有接口访问权限", "权限不足")
+        for token in ("必填参数", "参数错误", "没有接口访问权限", "权限不足", "无权限", "没有访问", "token不对", "token无效", "无效的token")
     )
 
 
@@ -114,6 +114,7 @@ class TushareDataSource(DataSourceBase):
         """初始化Tushare数据源"""
         # 不在初始化时设置token，在fetch_data时从config获取
         self.pro: Any = None
+        self._single_attempt = False
     
     def fetch_data(self, config: Dict, start_date: str, end_date: str) -> pd.DataFrame:
         """
@@ -134,8 +135,9 @@ class TushareDataSource(DataSourceBase):
             raise ValueError("Tushare配置中缺少token参数")
         
         # 设置token并创建API实例
-        ts.set_token(token)
-        self.pro = ts.pro_api()
+        # 逐日调度由外层按数据集统一重试，不能与翻页层的重试相乘。
+        self._single_attempt = bool(config.get("_single_attempt"))
+        self.pro = ts.pro_api(token)
         
         data_type = config.get('data_type', 'daily')
         api_name = config.get('api_name', data_type)  # 如果没有api_name，使用data_type作为默认值
@@ -227,8 +229,7 @@ class TushareDataSource(DataSourceBase):
         token = config.get("token")
         if not token:
             raise ValueError("Tushare 配置中缺少 token，无法拉取交易日历")
-        ts.set_token(token)
-        pro = ts.pro_api()
+        pro = ts.pro_api(token)
         digits_s = "".join(ch for ch in str(start_date) if ch.isdigit())[:8]
         digits_e = "".join(ch for ch in str(end_date) if ch.isdigit())[:8]
         frame = pro.trade_cal(
@@ -436,6 +437,11 @@ class TushareDataSource(DataSourceBase):
         field_list = self._as_field_list(fields)
         if not start_date or not end_date:
             raise ValueError("stk_limit 需要 start_date/end_date")
+        if start_date == end_date:
+            part = self._call_api(self.pro.stk_limit, {"trade_date": start_date}, field_list)
+            if part is not None and not part.empty:
+                time.sleep(0.12)
+            return part
         dates = pd.date_range(
             pd.Timestamp(start_date), pd.Timestamp(end_date), freq="D"
         )
@@ -475,6 +481,12 @@ class TushareDataSource(DataSourceBase):
         ]
         if not start_date or not end_date:
             raise ValueError("adj_factor 需要 start_date/end_date")
+        if start_date == end_date:
+            part = self._call_api(self.pro.adj_factor, {"trade_date": start_date}, field_list)
+            pause = float(config.get("pause_seconds", 0.12))
+            if pause > 0 and part is not None and not part.empty:
+                time.sleep(pause)
+            return part
         dates = pd.date_range(
             pd.Timestamp(start_date), pd.Timestamp(end_date), freq="D"
         )
@@ -1699,7 +1711,7 @@ class TushareDataSource(DataSourceBase):
         「接口挂了」和「本来就没有数据」，会把残缺结果当成功写入库。
         """
         last_error = None
-        for attempt in range(61):
+        for attempt in range(1 if self._single_attempt else 61):
             try:
                 if fields:
                     result = getter(**paras, fields=fields)
@@ -1708,7 +1720,7 @@ class TushareDataSource(DataSourceBase):
                 return result if result is not None else pd.DataFrame()
             except Exception as exc:
                 last_error = exc
-                if _is_non_retryable_tushare_error(exc):
+                if self._single_attempt or _is_non_retryable_tushare_error(exc):
                     raise
                 if attempt in (0, 5, 15, 30, 60):
                     print(
@@ -1735,7 +1747,7 @@ class TushareDataSource(DataSourceBase):
         while True:
             tmp = None
             last_error = None
-            for _ in range(61):
+            for _ in range(1 if self._single_attempt else 61):
                 try:
                     # 创建参数字典的副本，避免修改原始参数
                     current_paras = paras.copy()
@@ -1748,7 +1760,7 @@ class TushareDataSource(DataSourceBase):
                     break
                 except Exception as exc:
                     last_error = exc
-                    if _is_non_retryable_tushare_error(exc):
+                    if self._single_attempt or _is_non_retryable_tushare_error(exc):
                         raise
                     time.sleep(1)
             if last_error is not None:

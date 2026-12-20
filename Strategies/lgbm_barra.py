@@ -27,6 +27,13 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+from Strategies._rank_sampling import RankOptions
+from Strategies._barra_industry import ExposureRows, IndustryHistory
+from RiskModel.regression import Design
+from threadpoolctl import threadpool_limits
+
+from DataStore.returns import ENTRY_LAG, price_return
 import pandas as pd
 
 from FactorEvaluates.exposure_engine import (
@@ -48,6 +55,7 @@ from Strategies._factor_combo import (
     FactorLeg,
     cross_section_z,
     parse_factor_list,
+    top_indices,
 )
 from Strategies.lgbm import (
     DEFAULT_HORIZON,
@@ -62,6 +70,7 @@ from Strategies.lgbm import (
     _cap_group,
     _day_stride,
     _fit_ranker,
+    _score_model,
     _try_lightgbm,
 )
 from Strategies.rebalance_schedule import RebalanceGate, RebalanceSpec, parse_rebalance, spec_from_cli
@@ -86,7 +95,7 @@ class _BarraBook:
     label: np.ndarray
     harvest: np.ndarray
     expo: np.ndarray
-    xt: np.ndarray
+    xt: np.ndarray | ExposureRows
     weights: np.ndarray
     style_k: int
 
@@ -211,33 +220,33 @@ def residual_factor_panel(store, book: _BarraBook, name: str) -> np.ndarray:
     if bag is None:
         bag = {}
         setattr(store, "_lgbm_barra_xresid", bag)
-    raw = np.asarray(store.panel_for(name), dtype=np.float64)
-    mask = np.asarray(store.mask, dtype=bool)
-    n = min(int(raw.shape[0]), int(book.xt.shape[0]), int(mask.shape[0]))
-    key = str(name)
-    cached = bag.get(key)
-    start = 0 if cached is None else int(cached.shape[0])
-    if cached is not None and start >= n and cached.shape[1] == raw.shape[1]:
-        return cached[:n]
-    if start > n:
+    raw = store.panel_for(name)
+    n = min(len(raw), book.xt.shape[0], len(store.mask))
+    cached, start = bag.get(name, (None, 0))
+    if cached is None or cached.shape[1] != raw.shape[1]:
         start = 0
-        cached = None
-    if cached is None or start == 0:
-        logger.info("lgbm_barra 因子残差化 %s", name)
-    extra = _residualize_panel(
-        raw[start:n],
-        book.xt[start:n],
-        book.weights[start:n],
-        mask[start:n],
-        MIN_RESID_OBS,
-        int(book.style_k),
-    )
-    if cached is None or start == 0:
-        cached = extra
-    else:
-        cached = np.concatenate([cached[:start], extra], axis=0)
-    bag[key] = cached
-    return cached
+        cached = np.empty((n, raw.shape[1]), dtype=np.float64)
+    elif n <= start:
+        return cached[:n]
+    elif n > len(cached):
+        larger = np.empty((max(n, len(cached) * 3 // 2), raw.shape[1]), dtype=np.float64)
+        larger[:start] = cached[:start]
+        cached = larger
+    with threadpool_limits(limits=1, user_api="blas"):
+        if isinstance(book.xt, ExposureRows):
+            days = book.xt.days
+            for t in range(start, n):
+                cached[t], _ = _fit_cross_section(
+                    np.asarray(raw[t], dtype=np.float64), book.expo[t], book.weights[t],
+                    days[t] if days is not None else None,
+                )
+        else:
+            cached[start:n] = _residualize_panel(
+                raw[start:n], book.xt[start:n], book.weights[start:n],
+                store.mask[start:n], MIN_RESID_OBS, book.style_k,
+            )
+    bag[name] = cached, n
+    return cached[:n]
 
 
 def _holding_specific(resid_1d: np.ndarray, horizon: int) -> np.ndarray:
@@ -442,6 +451,24 @@ def _frames(store, names: Sequence[str]) -> Dict[str, pd.DataFrame]:
     return out
 
 
+def _adjusted_prices(store, field, rows):
+    px = store.panel_for(field)[rows]
+    adj = getattr(store, "market", {}).get("adj_factor")
+    if adj is None:
+        return px
+    scale = adj[rows]
+    return px * np.where(scale > 0, scale, np.nan)
+
+
+def _write_return(dst, store, field, lo, hi, lag, offset=0):
+    """Only adjust the newly matured rows in the visible prefix."""
+    if hi <= lo:
+        return
+    entry = _adjusted_prices(store, field, slice(lo + offset, hi + offset))
+    exit_px = _adjusted_prices(store, field, slice(lo + offset + lag, hi + offset + lag))
+    dst[lo:hi] = price_return(entry, exit_px, clip=field == "open")
+
+
 def _build_book(
     store, horizon: int, vol_window: int, label: str, barra_lambda: float
 ) -> _BarraBook:
@@ -481,28 +508,13 @@ def _build_book(
     else:
         expo = style
     weights = np.asarray(expo_mat.weights.to_numpy(dtype=np.float64), dtype=np.float64)
-    close = np.asarray(store.panel_for("close"), dtype=np.float64)
     mask_arr = np.asarray(store.mask, dtype=bool)
     n_dates, n_stocks, _n_k = expo.shape
     h = int(horizon)
     fwd = np.full((n_dates, n_stocks), np.nan, dtype=np.float64)
     daily = np.full((n_dates, n_stocks), np.nan, dtype=np.float64)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        if n_dates > h >= 1:
-            c0 = close[: n_dates - h]
-            c1 = close[h:]
-            fwd[: n_dates - h] = np.where(
-                np.isfinite(c0) & (c0 > 0) & np.isfinite(c1) & (c1 > 0),
-                c1 / c0 - 1.0,
-                np.nan,
-            )
-        c0 = close[: n_dates - 1]
-        c1 = close[1:]
-        daily[: n_dates - 1] = np.where(
-            np.isfinite(c0) & (c0 > 0) & np.isfinite(c1) & (c1 > 0),
-            c1 / c0 - 1.0,
-            np.nan,
-        )
+    _write_return(daily, store, "close", 0, n_dates - 1, 1)
+    _write_return(fwd, store, "open", 0, n_dates - h - ENTRY_LAG, h, ENTRY_LAG)
     resid_1d = np.full((n_dates, n_stocks), np.nan, dtype=np.float64)
     factor_ret = np.full((n_dates, style_k), np.nan, dtype=np.float64)
     for t in range(n_dates):
@@ -655,92 +667,91 @@ def _style_rows(raw: Dict[str, np.ndarray], mask: np.ndarray):
     return np.stack(cols, axis=2), weights
 
 
-def _industry_spans(members: pd.DataFrame):
-    """和 ``_fill_code_panel`` 相同的生效区间，按符号归好，后面只填新日期。"""
-    work = members.dropna(subset=["symbol", "industry_code"]).copy()
-    work["in_ts"] = pd.to_datetime(work.get("in_date"), errors="coerce")
-    work["out_ts"] = pd.to_datetime(work.get("out_date"), errors="coerce")
-    work = work.sort_values(["in_ts"], na_position="first")
-    spans: Dict[str, list] = {}
-    for rec in work.itertuples(index=False):
-        spans.setdefault(str(rec.symbol), []).append(
-            (rec.in_ts, rec.out_ts, str(rec.industry_code))
-        )
-    return spans
+def _industry_history(symbols):
+    from FactorEvaluates.industry_panel import INDUSTRY_SRC, _read_members
+    members = _read_members(MarketPanelLoader().storage, INDUSTRY_SRC, "l1")
+    if members is None or members.empty:
+        logger.warning("lgbm_barra 无申万一级，仅对风格回归")
+        return None
+    return IndustryHistory(members, symbols)
 
 
-def _codes_on_dates(spans, dates, symbols) -> np.ndarray:
-    date64 = pd.to_datetime(pd.Index(dates)).to_numpy(dtype="datetime64[ns]")
-    grid = np.empty((len(date64), len(symbols)), dtype=object)
-    grid[:] = None
-    if len(date64) == 0:
-        return grid
-    start0 = date64.min()
-    open_end = date64.max() + np.timedelta64(1, "D")
-    for j, sym in enumerate(symbols):
-        intervals = spans.get(str(sym))
-        if not intervals:
-            continue
-        col = grid[:, j]
-        for in_ts, out_ts, code in intervals:
-            start = start0 if pd.isna(in_ts) else np.datetime64(in_ts, "ns")
-            stop = open_end if pd.isna(out_ts) else np.datetime64(out_ts, "ns")
-            sl = (date64 >= start) & (date64 < stop)
-            if sl.any():
-                col[sl] = code
-    return grid
+def _fit_cross_section(y, style, weights, day):
+    """Keep the existing return clipping, WLS weights, sample floor and rank-deficient fallback."""
+    codes = day.codes() if day is not None else None
+    if codes is None:
+        return _wls_fit(y, style, weights, max(MIN_RESID_OBS, style.shape[1] + 6))
+    floor = max(MIN_RESID_OBS, style.shape[1] + day.count + 5)
+    valid = ((codes >= 0) & np.isfinite(y) & np.isfinite(weights) & (weights > 0)
+             & np.isfinite(style).all(axis=1))
+    resid = np.full(len(y), np.nan)
+    if int(valid.sum()) < floor:
+        return resid, np.full(style.shape[1] + 1, np.nan)
+    yy = y[valid]
+    mu, sd = float(yy.mean()), float(yy.std(ddof=0))
+    if sd > 1e-12:
+        yy = np.clip(yy, mu - WINSOR_SIGMA * sd, mu + WINSOR_SIGMA * sd)
+    design = Design(np.column_stack((np.ones(len(yy)), style[valid])), codes[valid], day.count - 1)
+    try:
+        fit = design.solve(yy, floor, weights[valid])
+        if fit.valid:
+            resid[valid] = yy - design.predict(fit.coefficients)
+            return resid, fit.coefficients
+    except np.linalg.LinAlgError:
+        pass
+    # The legacy path accepts the least-norm solution for collinear styles.
+    dense = np.column_stack((style, day.dummies(day.count)))
+    return _wls_fit(y, _active_design(dense, style.shape[1]), weights, floor)
 
 
-class _IndustryCursor:
-    """行业哑变量的游标。列号按首次出现固定，参照只用截至当天的计数。"""
+class SpecificLabels:
+    """Compute only matured dates that the ranker will consume. Cache one lookback."""
 
-    def __init__(self):
-        self.ids: Dict[str, int] = {}
-        self.counts = np.zeros(0, dtype=np.int64)
+    def __init__(self, store):
+        self.industry = _industry_history(store.symbols)
+        self.rows = {}
 
-    def append(self, codes: np.ndarray, mask: np.ndarray) -> np.ndarray:
-        grid = np.asarray(codes, dtype=object)
-        use = np.asarray(mask, dtype=bool)
-        n_rows, n_stocks = grid.shape
-        flat = pd.Series(np.where(use, grid, None).reshape(-1), dtype=object)
-        local, uniques = pd.factorize(flat, use_na_sentinel=True)
-        local = np.asarray(local, dtype=np.int32).reshape(n_rows, n_stocks)
-        if len(uniques):
-            remap = np.full(len(uniques), -1, dtype=np.int32)
-            for i, code in enumerate(uniques):
-                key = str(code)
-                gid = self.ids.get(key)
-                if gid is None:
-                    gid = len(self.ids)
-                    self.ids[key] = gid
-                remap[i] = gid
-            ids = np.where(local >= 0, remap[np.clip(local, 0, len(uniques) - 1)], -1)
-        else:
-            ids = np.full((n_rows, n_stocks), -1, dtype=np.int32)
-        n_ind = len(self.ids)
-        if int(self.counts.size) < n_ind:
-            grown = np.zeros(n_ind, dtype=np.int64)
-            grown[: int(self.counts.size)] = self.counts
-            self.counts = grown
-        out = np.full((n_rows, n_stocks, n_ind), np.nan, dtype=np.float64)
-        if n_ind == 0:
+    def window(self, store, t, lookback, horizon):
+        if t >= len(store.dates):
+            raise IndexError("特异收益标签超过可见日期")
+        need = lookback + horizon + ENTRY_LAG
+        start = t + 1 - need
+        last = t - horizon - ENTRY_LAG
+        out = np.full((need, len(store.symbols)), np.nan)
+        if last < 0:
             return out
-        for t in range(n_rows):
-            row = ids[t]
-            valid = row >= 0
-            if np.any(valid):
-                self.counts += np.bincount(row[valid], minlength=n_ind).astype(np.int64)
-            seen = np.flatnonzero(self.counts > 0)
-            if seen.size == 0:
-                continue
-            ref = int(seen[int(np.argmax(self.counts[seen]))])
-            active = seen[seen != ref]
-            if active.size == 0:
-                continue
-            block = np.full((n_stocks, int(active.size)), np.nan, dtype=np.float64)
-            block[valid] = (row[valid, None] == active[None, :]).astype(np.float64)
-            out[t][:, active] = block
+        if self.industry is not None:
+            lo = len(self.industry.days)
+            if lo <= last:
+                self.industry.append(store.dates[lo:last+1], store.mask[lo:last+1])
+        self.rows = {i: row for i, row in self.rows.items() if i >= start}
+        wanted = range(last, max(start, 0) - 1, -_day_stride(horizon))
+        missing = [i for i in wanted if i not in self.rows]
+        with threadpool_limits(limits=1, user_api="blas"):
+            for offset in range(0, len(missing), 32):
+                idx = np.asarray(missing[offset:offset + 32])
+                raw = {key: store.panel_for(key)[idx] for key in RAW_STYLE_NAMES if key in store.factors}
+                if SIZE_NAME not in raw:
+                    raise ValueError("lgbm_barra 缺少 style_size")
+                style, weights = _style_rows(raw, store.mask[idx])
+                entry = idx + ENTRY_LAG
+                returns = price_return(_adjusted_prices(store, "open", entry),
+                                       _adjusted_prices(store, "open", entry + horizon))
+                for j, i in enumerate(idx):
+                    day = self.industry.days[i] if self.industry is not None else None
+                    self.rows[i], _ = _fit_cross_section(returns[j], style[j], weights[j], day)
+        for i in wanted:
+            out[i - start] = self.rows[i]
         return out
+
+
+def specific_window(owner, ctx, need):
+    if need == 1:
+        return np.full((1, len(ctx.symbols)), np.nan)
+    cache = getattr(owner, "_specific_labels", None)
+    if cache is None:
+        cache = owner._specific_labels = SpecificLabels(ctx._store)
+    return cache.window(ctx._store, ctx._t, owner.lookback, owner.horizon)
 
 
 class _BarraCursor:
@@ -755,7 +766,7 @@ class _BarraCursor:
         self.n = 0
         self.cap = 0
         self.style_k = 0
-        self.ind_k = 0
+        self.need_harvest = True
         self.xt: Optional[np.ndarray] = None
         self.weights: Optional[np.ndarray] = None
         self.daily: Optional[np.ndarray] = None
@@ -768,12 +779,8 @@ class _BarraCursor:
         self._fwd_done = 0
         self._new_daily = (0, 0)
         self._new_fwd = (0, 0)
-        self._industry = _IndustryCursor()
-        self._members: Optional[pd.DataFrame] = None
-        self._spans = None
-        self._industry_off = False
+        self._industry = None
         self._announced = False
-        self._logged_ind = -1
 
     def advance(self, store, through: int) -> _BarraBook:
         end = int(through) + 1
@@ -781,43 +788,42 @@ class _BarraCursor:
         if end < 1 or end > n_visible:
             raise IndexError(f"账面只能写到可见长度 {n_visible}，收到 {end}")
         if end > self.n:
-            self._extend(store, end)
+            with threadpool_limits(limits=1, user_api="blas"):
+                self._extend(store, end)
         return self._view(end)
 
     def _view(self, n: int) -> _BarraBook:
         if self.xt is None or self.style_k <= 0:
             raise ValueError("lgbm_barra 账面还没有风格暴露")
+        harvest = self.harvest[:n] if self.need_harvest else np.broadcast_to(np.nan, self.weights[:n].shape)
         return _BarraBook(
             label=self.label_arr[:n],
-            harvest=self.harvest[:n],
+            harvest=harvest,
             expo=self.xt[:n, :, : self.style_k],
-            xt=self.xt[:n],
+            xt=ExposureRows(self.xt[:n], self._industry),
             weights=self.weights[:n],
             style_k=self.style_k,
         )
 
     def _extend(self, store, end: int) -> None:
-        dates = [str(d) for d in store.dates][:end]
-        symbols = pd.Index([str(s) for s in store.symbols])
-        n_stocks = int(len(symbols))
+        n_stocks = len(store.symbols)
         lo = self.n
-        style, weights = self._style_chunk(store, lo, end, dates, symbols)
+        style, weights = self._style_chunk(store, lo, end)
         if self.style_k and int(style.shape[2]) != self.style_k:
             raise ValueError("风格列数在追加过程中变了")
-        ind = self._industry_chunk(store, lo, end, dates, symbols)
-        chunk_k = 0 if ind is None else int(ind.shape[2])
-        ind_k = max(self.ind_k, chunk_k)
-        self._ensure(end, n_stocks, int(style.shape[2]), ind_k)
-        self.xt[lo:end, :, : self.style_k] = style
-        if ind is not None and chunk_k:
-            self.xt[lo:end, :, self.style_k : self.style_k + chunk_k] = ind
+        if not lo:
+            self._industry = _industry_history(store.symbols)
+        if self._industry is not None:
+            self._industry.append(store.dates[lo:end], store.mask[lo:end])
+        self._ensure(end, n_stocks, int(style.shape[2]))
+        self.xt[lo:end] = style
         self.weights[lo:end] = weights
-        close = np.asarray(store.panel_for("close"), dtype=np.float64)[:end]
-        mask = np.asarray(store.mask, dtype=bool)[:end]
-        self._fill_returns(close, end)
-        self._fit_daily(mask)
-        self._fit_labels(mask)
-        self._fill_harvest(lo, end)
+        self._fill_returns(store, end)
+        if self.daily is not None:
+            self._fit_daily()
+        self._fit_labels()
+        if self.need_harvest:
+            self._fill_harvest(lo, end)
         self.n = end
         if not self._announced:
             self._announce()
@@ -841,84 +847,50 @@ class _BarraCursor:
                 win,
             )
 
-    def _style_chunk(self, store, lo: int, hi: int, dates, symbols: pd.Index):
+    def _style_chunk(self, store, lo: int, hi: int):
         raw: Dict[str, np.ndarray] = {}
         for name in RAW_STYLE_NAMES:
             try:
-                arr = np.asarray(store.panel_for(name), dtype=np.float64)[:hi]
+                arr = store.panel_for(name)[:hi]
             except KeyError:
                 continue
-            if arr.shape[0] < hi or arr.shape[1] != len(symbols):
+            if arr.shape[0] < hi or arr.shape[1] != len(store.symbols):
                 continue
             raw[name] = arr[lo:hi]
         if SIZE_NAME not in raw:
             raise ValueError("lgbm_barra 缺少 style_size，无法组 Barra 暴露（需已入库 CNE5 风格因子）")
         mask = np.asarray(store.mask, dtype=bool)[:hi][lo:hi]
         if lo == 0:
-            logger.info("lgbm_barra 组装 Barra 暴露 %s 日 × %s 只", hi, len(symbols))
+            logger.info("lgbm_barra 组装 Barra 暴露 %s 日 × %s 只", hi, len(store.symbols))
         return _style_rows(raw, mask)
 
-    def _industry_chunk(self, store, lo: int, hi: int, dates, symbols: pd.Index):
-        if self._industry_off:
-            return None
-        if self._members is None:
-            try:
-                from FactorEvaluates.industry_panel import INDUSTRY_SRC, _read_members
-
-                self._members = _read_members(MarketPanelLoader().storage, INDUSTRY_SRC, "l1")
-            except Exception:
-                logger.exception("lgbm_barra 加载行业失败，仅对风格回归")
-                self._industry_off = True
-                return None
-            if self._members is None or self._members.empty:
-                logger.warning("lgbm_barra 无申万一级，仅对风格回归")
-                self._industry_off = True
-                return None
-            self._spans = _industry_spans(self._members)
-        codes = _codes_on_dates(self._spans, dates[lo:hi], symbols)
-        use = np.asarray(store.mask, dtype=bool)[:hi][lo:hi]
-        if use.shape != codes.shape:
-            raise ValueError(f"行业 mask {use.shape} 与代码 {codes.shape} 不一致")
-        ind = self._industry.append(codes, use)
-        ind_k = int(ind.shape[2])
-        if ind_k > 0 and ind_k != self._logged_ind:
-            logger.info(
-                "lgbm_barra 行业哑变量按截至当日的成分计数选取参照，行业列 %s",
-                ind_k,
-            )
-            self._logged_ind = ind_k
-        if ind_k == 0:
-            return None
-        return ind
-
-    def _ensure(self, rows: int, n_stocks: int, style_k: int, ind_k: int) -> None:
-        width = int(style_k) + int(ind_k)
+    def _ensure(self, rows: int, n_stocks: int, style_k: int) -> None:
         if self.xt is None:
-            self.style_k = int(style_k)
-            self.ind_k = int(ind_k)
-            self._allocate(max(int(rows), 32), n_stocks, width)
-            return
-        if int(ind_k) != self.ind_k or int(style_k) != self.style_k:
-            self._widen(n_stocks, int(style_k), int(ind_k))
-        if int(rows) > self.cap:
-            self._grow(max(int(rows), self.cap * 2), n_stocks)
+            self.style_k = style_k
+            self._allocate(max(rows, 32), n_stocks, style_k)
+        elif rows > self.cap:
+            self._grow(max(rows, self.cap + max(128, self.cap // 3)))
 
     def _allocate(self, cap: int, n_stocks: int, width: int) -> None:
         self.cap = int(cap)
         self.xt = np.full((self.cap, n_stocks, width), np.nan, dtype=np.float64)
         self.weights = np.full((self.cap, n_stocks), np.nan, dtype=np.float64)
-        self.daily = np.full((self.cap, n_stocks), np.nan, dtype=np.float64)
-        self.fwd = np.full((self.cap, n_stocks), np.nan, dtype=np.float64)
-        self.resid_1d = np.full((self.cap, n_stocks), np.nan, dtype=np.float64)
-        self.factor_ret = np.full((self.cap, self.style_k), np.nan, dtype=np.float64)
-        self.harvest = np.full((self.cap, n_stocks), np.nan, dtype=np.float64)
+        if self.need_harvest or self.label_name in ("sharpe", "util"):
+            self.daily = np.full_like(self.weights, np.nan)
+            self.resid_1d = np.full_like(self.weights, np.nan)
+            self.factor_ret = np.full((self.cap, self.style_k), np.nan)
+        if self.label_name != "style":
+            self.fwd = np.full_like(self.weights, np.nan)
+        if self.need_harvest:
+            self.harvest = np.full_like(self.weights, np.nan)
         self.label_arr = np.full((self.cap, n_stocks), np.nan, dtype=np.float64)
 
-    def _grow(self, cap: int, n_stocks: int) -> None:
+    def _grow(self, cap: int) -> None:
         old = self.cap
-        width = int(self.xt.shape[2])
 
-        def _longer(arr: np.ndarray) -> np.ndarray:
+        def _longer(arr):
+            if arr is None:
+                return None
             shape = (cap,) + arr.shape[1:]
             out = np.full(shape, np.nan, dtype=np.float64)
             out[:old] = arr[:old]
@@ -933,60 +905,40 @@ class _BarraCursor:
         self.harvest = _longer(self.harvest)
         self.label_arr = _longer(self.label_arr)
         self.cap = int(cap)
-        del n_stocks, width
 
-    def _widen(self, n_stocks: int, style_k: int, ind_k: int) -> None:
-        width = int(style_k) + int(ind_k)
-        grown = np.full((self.cap, n_stocks, width), np.nan, dtype=np.float64)
-        old_w = int(self.xt.shape[2])
-        grown[:, :, :old_w] = self.xt[:, :, :old_w]
-        self.xt = grown
-        self.style_k = int(style_k)
-        self.ind_k = int(ind_k)
+    def _fit(self, t, returns):
+        day = self._industry.days[t] if self._industry is not None else None
+        return _fit_cross_section(returns, self.xt[t], self.weights[t], day)
 
-    def _fill_returns(self, close: np.ndarray, end: int) -> None:
+    def _fill_returns(self, store, end: int) -> None:
         h = self.horizon
-        daily_lo = self._daily_done
-        daily_hi = end - 1
-        self._write_return(self.daily, close, daily_lo, daily_hi, 1)
-        self._daily_done = daily_hi
-        self._new_daily = (daily_lo, daily_hi)
+        if self.daily is not None:
+            daily_lo = self._daily_done
+            daily_hi = end - 1
+            _write_return(self.daily, store, "close", daily_lo, daily_hi, 1)
+            self._daily_done = daily_hi
+            self._new_daily = (daily_lo, daily_hi)
+        if self.fwd is None:
+            return
         fwd_lo = self._fwd_done
-        fwd_hi = end - h
+        fwd_hi = end - h - ENTRY_LAG
         if fwd_hi > fwd_lo:
-            self._write_return(self.fwd, close, fwd_lo, fwd_hi, h)
+            _write_return(self.fwd, store, "open", fwd_lo, fwd_hi, h, ENTRY_LAG)
             self._fwd_done = fwd_hi
         self._new_fwd = (fwd_lo, self._fwd_done)
 
-    @staticmethod
-    def _write_return(dst, close, lo: int, hi: int, lag: int) -> None:
-        if hi <= lo:
-            return
-        c0 = close[lo:hi]
-        c1 = close[lo + lag : hi + lag]
-        with np.errstate(invalid="ignore", divide="ignore"):
-            dst[lo:hi] = np.where(
-                np.isfinite(c0) & (c0 > 0) & np.isfinite(c1) & (c1 > 0),
-                c1 / c0 - 1.0,
-                np.nan,
-            )
-
-    def _fit_daily(self, mask: np.ndarray) -> None:
+    def _fit_daily(self) -> None:
         lo, hi = self._new_daily
         for t in range(lo, hi):
             if not np.isfinite(self.daily[t]).any():
                 continue
-            design = _active_design(self.xt[t], self.style_k)
-            floor = max(MIN_RESID_OBS, int(design.shape[1]) + 6)
-            if int(mask[t].sum()) < floor:
-                continue
-            resid, beta = _wls_fit(self.daily[t], design, self.weights[t], floor)
+            resid, beta = self._fit(t, self.daily[t])
             self.resid_1d[t] = resid
             if beta.size > 1:
                 take = min(self.style_k, int(beta.size) - 1)
                 self.factor_ret[t, :take] = beta[1 : 1 + take]
 
-    def _fit_labels(self, mask: np.ndarray) -> None:
+    def _fit_labels(self) -> None:
         lo, hi = self._new_fwd
         name = self.label_name
         if name == "style" or hi <= lo:
@@ -998,11 +950,7 @@ class _BarraCursor:
             for t in range(lo, hi):
                 if not np.isfinite(self.fwd[t]).any():
                     continue
-                design = _active_design(self.xt[t], self.style_k)
-                floor = max(MIN_RESID_OBS, int(design.shape[1]) + 6)
-                if int(mask[t].sum()) < floor:
-                    continue
-                resid, _beta = _wls_fit(self.fwd[t], design, self.weights[t], floor)
+                resid, _beta = self._fit(t, self.fwd[t])
                 self.label_arr[t] = resid
             return
         self._fill_risk_labels(lo, hi)
@@ -1011,7 +959,8 @@ class _BarraCursor:
         if hi <= lo:
             return
         win = self.vol_window
-        spec = _rolling_nanstd(self.resid_1d[:hi], win, min_obs=20)
+        base_day = max(0, lo - win)
+        spec = _rolling_nanstd(self.resid_1d[base_day:hi], win, min_obs=20)
         spec = np.where(np.isfinite(spec) & (spec >= VOL_FLOOR), spec, VOL_FLOOR)
         h = float(self.horizon)
         for t in range(lo, hi):
@@ -1031,7 +980,7 @@ class _BarraCursor:
                 if finite.any():
                     xt = x[finite]
                     sys = np.einsum("nk,kl,nl->n", xt, cov, xt)
-                    var = np.maximum(sys, 0.0) + np.square(spec[t, finite])
+                    var = np.maximum(sys, 0.0) + np.square(spec[t - base_day, finite])
                     h_var = var * h
                     base = self.fwd[t, finite]
                     if self.label_name == "sharpe":
@@ -1072,6 +1021,8 @@ def barra_book(
         cur = _BarraCursor(
             key, int(horizon), int(vol_window), str(label), float(barra_lambda)
         )
+        cur.need_harvest = bool(label == "style" or getattr(owner, "harvest", True)
+                                or getattr(owner, "pos_style", False))
         setattr(holder, "_barra_cursor", cur)
     end = len(store.dates) - 1 if through is None else int(through)
     return cur.advance(store, end)
@@ -1108,6 +1059,9 @@ def stack_barra_xy(
     lookback: int,
     horizon: int,
     seed: int = 42,
+    group_cap: int = MAX_GROUP,
+    sampling: str = "tails",
+    label: str = "uniform",
     expo_hist: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     step = _day_stride(horizon)
@@ -1122,7 +1076,7 @@ def stack_barra_xy(
     i = last
     extra_k = 0 if expo is None or expo.ndim < 3 else int(expo.shape[2])
     n_f = len(factor_hist) + extra_k
-    while i >= 0:
+    while i >= 0 and len(xs) < MAX_GROUPS:
         uni = mask[i]
         y = _cs_winsor_z(lab[i], uni)
         extra = None if expo is None else expo[i]
@@ -1131,7 +1085,7 @@ def stack_barra_xy(
         if int(row_ok.sum()) < 8:
             i -= step
             continue
-        xx, yy = _cap_group(z[row_ok], y[row_ok], MAX_GROUP, rng)
+        xx, yy = _cap_group(z[row_ok], y[row_ok], group_cap, rng, mode=sampling, label=label)
         xs.append(xx)
         ys.append(yy)
         groups.append(int(yy.shape[0]))
@@ -1142,10 +1096,6 @@ def stack_barra_xy(
             np.empty(0, dtype=np.int32),
             np.empty(0, dtype=np.int32),
         )
-    if len(xs) > MAX_GROUPS:
-        xs = xs[:MAX_GROUPS]
-        ys = ys[:MAX_GROUPS]
-        groups = groups[:MAX_GROUPS]
     return np.vstack(xs), np.concatenate(ys), np.asarray(groups, dtype=np.int32)
 
 
@@ -1160,6 +1110,7 @@ def combine_scores_lgbm_barra(
     min_rows: int = DEFAULT_MIN_ROWS,
     blend: float = DEFAULT_BLEND,
     expo_hist: Optional[np.ndarray] = None,
+    rank_options: RankOptions = RankOptions(),
     model: Optional[object] = None,
 ) -> Tuple[np.ndarray, Optional[object]]:
     today_uni = np.asarray(mask_hist[-1], dtype=bool)
@@ -1185,13 +1136,18 @@ def combine_scores_lgbm_barra(
             lookback=lookback,
             horizon=horizon,
             seed=42 + int(lookback) + int(horizon),
+            group_cap=rank_options.limit,
+            sampling=rank_options.sampling,
+            label=rank_options.label,
             expo_hist=expo_hist,
         )
         need_rows = max(int(min_rows), 80 * len(factor_hist))
         if groups.size < MIN_GROUPS or x.shape[0] < need_rows:
             return eq, None
         try:
-            fitted = _fit_ranker(lgb, x, y, groups)
+            fitted = _fit_ranker(
+                lgb, x, y, groups, n_jobs=rank_options.jobs, label_scheme=rank_options.label,
+            )
         except Exception:
             logger.exception("lgbm_barra 排序拟合失败，回退等权")
             return eq, None
@@ -1202,7 +1158,7 @@ def combine_scores_lgbm_barra(
     ok = today_uni & np.all(np.isfinite(z), axis=1)
     if int(ok.sum()) == 0:
         return eq, fitted
-    tree[ok] = np.asarray(fitted.predict(z[ok]), dtype=np.float64)
+    tree[ok] = _score_model(fitted, z[ok])
     tz = cross_section_z(tree, ok)
     b = float(np.clip(blend, 0.0, 1.0))
     both = np.isfinite(tz) & np.isfinite(eq)
@@ -1282,6 +1238,7 @@ class LgbmBarraTopK(Strategy):
             refit=refit,
             blend=blend,
             smooth=smooth,
+            rank_options=RankOptions.from_args(args),
             label=label,
             vol_window=vol_window,
             barra_lambda=barra_lambda,
@@ -1301,6 +1258,7 @@ class LgbmBarraTopK(Strategy):
             cli_field("horizon", "LGBM持有期", "int", default=DEFAULT_HORIZON),
             cli_field("refit", "同一模型沿用交易日数", "int", default=DEFAULT_REFIT),
             cli_field("blend", "树分权重", "float", default=DEFAULT_BLEND),
+            *RankOptions.fields(),
             cli_field("smooth", "上期分数平滑", "float", default=DEFAULT_SMOOTH),
             cli_field("label", "Barra标签 resid/raw/util/sharpe/style", "str", default=DEFAULT_LABEL),
             cli_field("vol_window", "风险估计窗口", "int", default=DEFAULT_VOL_WINDOW),
@@ -1316,7 +1274,7 @@ class LgbmBarraTopK(Strategy):
         legs = parse_factor_list(args.factor)
         names = [name for name, _sign in legs]
         extra = [name for name in RAW_STYLE_NAMES if name not in names]
-        return {"factors": names + extra}
+        return {"compact": True, "factors": names + extra}
 
     @classmethod
     def warmup(cls, args) -> int:
@@ -1372,6 +1330,7 @@ class LgbmBarraTopK(Strategy):
         pos_style: bool = False,
         neutral: bool = False,
         resid_x: bool = False,
+        rank_options: RankOptions = RankOptions(),
     ):
         legs: List[FactorLeg] = []
         for item in factors:
@@ -1383,6 +1342,7 @@ class LgbmBarraTopK(Strategy):
         if not legs:
             raise ValueError("lgbm_barra 至少需要一个因子")
         self.legs = legs
+        self.rank_options = rank_options
         self.n = max(1, int(n))
         self.allocator = allocator or EqualWeight()
         self.rebalance = (
@@ -1417,19 +1377,18 @@ class LgbmBarraTopK(Strategy):
         return int(t) - int(self._fitted_t) >= int(self.refit)
 
     def _lgbm_score(self, ctx: DayContext) -> np.ndarray:
-        need = self.lookback + self.horizon
+        need = self.lookback + self.horizon + ENTRY_LAG if self._need_refit(ctx._t) else 1
         t = int(ctx._t)
-        book = barra_book(
-            ctx._store,
-            self.horizon,
-            self.vol_window,
-            self.label,
-            self.barra_lambda,
-            through=t,
-            owner=self,
-        )
-        mask = _window2(ctx._store.mask, t, need)
-        label_hist = _window2(book.label, t, need)
+        mask = ctx.mask_history(need)
+        labels_only = (self.label == "resid" and not self.resid_x and not self.neutral
+                       and not self.pos_style and self.harvest == 0)
+        if labels_only:
+            book = None
+            label_hist = specific_window(self, ctx, need)
+        else:
+            book = barra_book(ctx._store, self.horizon, self.vol_window, self.label,
+                              self.barra_lambda, through=t, owner=self)
+            label_hist = _window2(book.label, t, need)
         signs = [sign for _, sign in self.legs]
         if self.label == "resid" and self.resid_x:
             factor_hist = [
@@ -1455,9 +1414,12 @@ class LgbmBarraTopK(Strategy):
             min_rows=self.min_rows,
             blend=self.blend,
             expo_hist=expo_hist,
+            rank_options=self.rank_options,
             model=reuse,
         )
         if self._need_refit(t):
+            if fitted is None:
+                ctx.model_fallback = "reuse_previous_model" if self.last_model is not None else "fit_unavailable"
             if fitted is not None:
                 self.last_model = fitted
                 self._fitted_t = t
@@ -1472,14 +1434,15 @@ class LgbmBarraTopK(Strategy):
                     min_rows=self.min_rows,
                     blend=self.blend,
                     expo_hist=expo_hist,
+                    rank_options=self.rank_options,
                     model=self.last_model,
                 )
         else:
             self.last_model = fitted if fitted is not None else self.last_model
-        today_h = np.asarray(book.harvest[t], dtype=np.float64)
-        self._last_harvest = today_h
         today = np.asarray(mask[-1], dtype=bool)
-        score = _mix_harvest(score, today_h, today, self.harvest)
+        if book is not None and (self.harvest > 0 or self.pos_style):
+            self._last_harvest = np.asarray(book.harvest[t], dtype=np.float64)
+            score = _mix_harvest(score, self._last_harvest, today, self.harvest)
         if self.neutral:
             xt_today = _active_design(np.asarray(book.xt[t], dtype=np.float64), book.style_k)
             score = _residualize_score(score, xt_today, today)
@@ -1497,20 +1460,19 @@ class LgbmBarraTopK(Strategy):
             return held
 
         values = self._lgbm_score(ctx)
+        if not (ctx.universe() & np.isfinite(values)).any():
+            return self._gate.missing(ctx)
         if self.pos_style and self._last_harvest is not None:
             hv = np.asarray(self._last_harvest, dtype=np.float64)
             if hv.shape == values.shape:
                 values = np.where(np.isfinite(hv) & (hv > 0), values, np.nan)
         tradable = ctx.universe() & np.isfinite(values)
-        ranked = np.where(tradable, values, -np.inf)
-        k = int(min(self.n, int(tradable.sum())))
-        if k <= 0:
+        pick = top_indices(values, tradable, self.n)
+        if not pick.size:
             weights = np.zeros(len(ctx.symbols))
             return self._gate.remember(
                 TargetHoldings.from_array(ctx.asof, ctx.execute_on, ctx.symbols, weights)
             )
-        pick = np.argpartition(ranked, -k)[-k:]
-        pick = pick[tradable[pick]]
         weights = self.allocator.size(ctx, pick)
         return self._gate.remember(
             TargetHoldings.from_array(ctx.asof, ctx.execute_on, ctx.symbols, weights)

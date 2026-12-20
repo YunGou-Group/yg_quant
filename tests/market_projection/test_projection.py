@@ -464,7 +464,7 @@ def test_new_projected_field_triggers_schema_rebuild(projected):
     )
 
 
-def test_stock_axis_change_triggers_new_epoch(projected):
+def test_new_listing_appends_without_shifting_old_slots(projected):
     db, root, writer, before = projected
     db.upsert_stock_basic(
         pd.DataFrame(
@@ -492,9 +492,73 @@ def test_stock_axis_change_triggers_new_epoch(projected):
         )
     )
     after = writer.publish(chunk_days=1)
-    assert after["epoch"] != before["epoch"]
+    assert after["epoch"] == before["epoch"]
+    assert after["commit"] != before["commit"]
+    writer.validate()
     reader = MarketProjectionReader(str(root), sidecar_storage=db)
-    assert "SZ300001" in reader.read_panel("open").columns
+    panel = reader.read_panel("open")
+    assert list(panel.columns) == ["SH600000", "SZ000001", "SZ300001"]
+    assert panel.loc["2024-01-02", "SH600000"] == 10.0
+    assert panel.loc["2024-01-03", "SZ000001"] == 20.0
+    assert np.isnan(panel.loc["2024-01-02", "SZ300001"])
+    assert panel.loc["2024-01-04", "SZ300001"] == 30.0
+    _assert_panel_matches_sqlite(db, reader)
+
+
+def test_new_symbol_listed_on_published_day_rebuilds(projected):
+    db, root, writer, before = projected
+    db.upsert_market_data(
+        pd.DataFrame(
+            [
+                {
+                    "ts_code": "SH600000",
+                    "trade_date": "2024-01-04",
+                    "open": 12.0,
+                    "close": 12.5,
+                    "vol": 102.0,
+                    "amount": 1002.0,
+                    "adj_factor": 2.0,
+                }
+            ]
+        )
+    )
+    mid = writer.publish(chunk_days=1)
+    assert mid["epoch"] == before["epoch"]
+    db.upsert_stock_basic(
+        pd.DataFrame(
+            {
+                "ts_code": ["300001.SZ"],
+                "name": ["C"],
+                "list_date": ["20240104"],
+                "list_status": ["L"],
+            }
+        )
+    )
+    db.upsert_market_data(
+        pd.DataFrame(
+            [
+                {
+                    "ts_code": "SZ300001",
+                    "trade_date": "2024-01-05",
+                    "open": 30.0,
+                    "close": 31.0,
+                    "vol": 300.0,
+                    "amount": 3000.0,
+                    "adj_factor": 1.0,
+                }
+            ]
+        )
+    )
+    after = writer.publish(chunk_days=1)
+    assert after["epoch"] != mid["epoch"]
+    writer.validate()
+    reader = MarketProjectionReader(str(root), sidecar_storage=db)
+    panel = reader.read_panel("open")
+    assert list(panel.columns) == ["SH600000", "SZ000001", "SZ300001"]
+    assert panel.loc["2024-01-02", "SH600000"] == 10.0
+    assert np.isnan(panel.loc["2024-01-04", "SZ300001"])
+    assert panel.loc["2024-01-05", "SZ300001"] == 30.0
+    _assert_panel_matches_sqlite(db, reader)
 
 
 def _assert_panel_matches_sqlite(db, reader, fields=("open", "close")):
@@ -696,7 +760,8 @@ def test_delist_hides_later_day_without_clipping_last_bar(projected):
         )
     )
     after = writer.publish(chunk_days=1)
-    assert after["epoch"] != before["epoch"]
+    assert after["epoch"] == before["epoch"]
+    assert after["commit"] != before["commit"]
     writer.validate()
     reader = MarketProjectionReader(str(root), sidecar_storage=db)
     panel = reader.read_panel("open")
@@ -894,3 +959,65 @@ def test_change_while_waiting_for_writer_lock_forces_safe_rebuild(projected):
         .loc["2024-01-02", "SH600000"]
         == 99.0
     )
+
+
+def test_interrupted_axis_update_preserves_published_snapshot(projected, monkeypatch):
+    import DailyUpdates.storage.market_projection as projection
+
+    db, root, writer, before = projected
+    old = MarketProjectionReader(str(root), strict=False)
+    expected = old.read_panel("open")
+    # Slot zero sorts before the existing delisting. Changing the log in place
+    # would invalidate the old manifest even though no old row changes width.
+    db.upsert_stock_basic(_stock_basic().iloc[:1].assign(delist_date="20240109", list_status="D"))
+    original = projection._atomic_write_text
+
+    def fail_switch(path, text):
+        if path == writer.current_path:
+            raise RuntimeError("before CURRENT")
+        return original(path, text)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(projection, "_atomic_write_text", fail_switch)
+        with pytest.raises(RuntimeError, match="before CURRENT"):
+            writer.publish()
+    assert writer.validate()["commit"] == before["commit"]
+    reader = MarketProjectionReader(str(root), strict=False)
+    assert reader.delist == old.delist
+    pd.testing.assert_frame_equal(reader.read_panel("open"), expected)
+    after = writer.publish()
+    assert after["epoch"] == before["epoch"]
+    assert after["commit"] != before["commit"]
+    assert MarketProjectionReader(str(root), sidecar_storage=db).delist[0] == "2024-01-09"
+    assert writer._read_epoch_axes(old.epoch_dir, before)[2] == old.delist
+
+
+def test_legacy_axes_remain_readable_after_append(projected):
+    import shutil
+    db, root, writer, before = projected
+    epoch = root / "epochs" / before["epoch"]
+    commit = epoch / "commits" / before["commit"]
+    shutil.copytree(commit / "axes", epoch / "axes")
+    before["schema_version"] = 1
+    (commit / "manifest.json").write_text(json.dumps(before), encoding="utf-8")
+    reader = MarketProjectionReader(str(root), sidecar_storage=db)
+    assert len(reader.calendar) == 2
+    db.upsert_market_data(_market(("2024-01-04",)))
+    after = writer.publish()
+    assert after["epoch"] == before["epoch"]
+    assert after["schema_version"] == 2
+    assert len(MarketProjectionReader(str(root), sidecar_storage=db).calendar) == 3
+    assert (epoch / "axes" / "calendar.txt").read_text().splitlines() == reader.calendar
+
+
+def test_corrupt_axis_cannot_be_carried_into_next_commit(projected):
+    from DailyUpdates.storage.market_projection import ProjectionError
+
+    db, root, writer, before = projected
+    epoch = root / "epochs" / before["epoch"]
+    axes = epoch / "commits" / before["commit"] / "axes"
+    (axes / "calendar.txt").write_text("2024-01-01\n2024-01-03\n", encoding="utf-8")
+    db.upsert_market_data(_market(("2024-01-04",)))
+    with pytest.raises(ProjectionError, match="哈希"):
+        writer.publish()
+    assert load_pointer(root).commit == before["commit"]

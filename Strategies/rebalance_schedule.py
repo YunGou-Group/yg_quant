@@ -191,11 +191,11 @@ class RebalanceGate:
         )
         if due:
             return None
-        if self._held:
-            return TargetHoldings(ctx.asof, ctx.execute_on, dict(self._held))
-        return TargetHoldings.from_array(
-            ctx.asof, ctx.execute_on, ctx.symbols, np.zeros(len(ctx.symbols))
-        )
+        return TargetHoldings.hold(ctx, weights=self._held)
+
+    def missing(self, ctx: DayContext) -> TargetHoldings:
+        reason = "no_valid_factor" if ctx.universe().any() else "empty_universe"
+        return TargetHoldings.hold(ctx, reason, weights=self._held)
 
     def remember(self, holdings: TargetHoldings) -> TargetHoldings:
         if self.spec.holds_between:

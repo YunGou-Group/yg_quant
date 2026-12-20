@@ -70,31 +70,29 @@ def events_to_schedule(
     work["cash"] = cash[keep]
     work["ratio"] = ratio[keep]
     grouped = work.groupby(["ex_date", "symbol"], sort=False)[["cash", "ratio"]].sum()
-    allowed_dates = {_iso(day) for day in dates}
-    index = {str(symbol): i for i, symbol in enumerate(symbols)}
-    buckets: Dict[str, list] = {}
-    for (day, symbol), row in grouped.iterrows():
-        day_s = str(day)
-        if day_s not in allowed_dates:
-            continue
-        loc = index.get(str(symbol))
-        if loc is None:
-            continue
-        buckets.setdefault(day_s, []).append(
-            (loc, float(row["cash"]), 1.0 + float(row["ratio"]))
-        )
+    days = grouped.index.get_level_values("ex_date")
+    normalized = pd.Index([_iso(d) for d in dates])
+    date_idx = normalized.get_indexer(days)
+    symbol_idx = pd.Index(symbols).get_indexer(grouped.index.get_level_values("symbol"))
+    valid = (date_idx >= 0) & (symbol_idx >= 0)
+    selected = np.flatnonzero(valid)
+    order = selected[np.lexsort((symbol_idx[valid], date_idx[valid]))]
+    dates_sorted = date_idx[order]
+    idx = symbol_idx[order]
+    cash = grouped["cash"].to_numpy()[order]
+    mult = 1.0 + grouped["ratio"].to_numpy()[order]
     book: DividendBook = {}
-    for day, rows in buckets.items():
-        rows.sort(key=lambda item: item[0])
-        idx = np.asarray([item[0] for item in rows], dtype=np.int64)
-        cash_ps = np.asarray([item[1] for item in rows], dtype=np.float64)
-        mult = np.asarray([item[2] for item in rows], dtype=np.float64)
-        book[day] = (idx, cash_ps, mult)
+    if not len(order):
+        return book
+    for start in np.flatnonzero(np.r_[True, np.diff(dates_sorted) != 0]):
+        day = dates_sorted[start]
+        stop = np.searchsorted(dates_sorted, day, side="right")
+        book[normalized[day]] = (idx[start:stop], cash[start:stop], mult[start:stop])
     return book
 
 
 def _read_implemented(path: Path, start: str, end: str) -> pd.DataFrame:
-    uri = f"file:{path.resolve()}?mode=ro"
+    uri = path.resolve().as_uri() + "?mode=ro"
     connection = sqlite3.connect(uri, uri=True)
     try:
         found = connection.execute(

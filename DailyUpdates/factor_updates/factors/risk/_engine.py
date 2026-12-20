@@ -27,6 +27,9 @@ import numpy as np
 import pandas as pd
 from numba import njit
 
+from DailyUpdates.factor_updates.cache import PanelCache, register_cleanup
+from DataStore.financial_pit import ttm_events, version_events
+
 from yg_quant_repo import default_db_path
 
 from DailyUpdates.factor_updates.factors._fin_io import read_financial_indicator_raw
@@ -124,81 +127,15 @@ def scale_percent_ratio(series: pd.Series) -> pd.Series:
 
 def annual_regression_growth(fin: pd.DataFrame, field: str) -> pd.DataFrame:
     """年报序列的聚宽增长斜率。返回 ts_code, ann_date, end_date, value。"""
-    empty = pd.DataFrame(columns=["ts_code", "ann_date", "end_date", "value"])
-    if fin is None or fin.empty or field not in fin.columns:
-        return empty
-    work = fin[["ts_code", "ann_date", "end_date", field]].copy()
-    work["ann_date"] = pd.to_datetime(work["ann_date"], errors="coerce")
-    work["end_date"] = pd.to_datetime(work["end_date"], errors="coerce")
-    work[field] = pd.to_numeric(work[field], errors="coerce")
-    work = work.dropna(subset=["ts_code", "ann_date", "end_date", field])
-    work = work.loc[work["end_date"].dt.month == 12]
-    if work.empty:
-        return empty
-    work = work.sort_values(["ts_code", "end_date", "ann_date"])
-    work = work.drop_duplicates(["ts_code", "end_date"], keep="last")
-    rows: List[Tuple[str, pd.Timestamp, pd.Timestamp, float]] = []
-    for code, grp in work.groupby("ts_code", sort=False):
-        end = grp["end_date"].to_numpy()
-        ann = grp["ann_date"].to_numpy()
-        val = grp[field].to_numpy(dtype=np.float64)
-        for i in range(val.size):
-            known = (ann <= ann[i]) & (end <= end[i])
-            idx = np.flatnonzero(known)
-            if idx.size < 4:
-                continue
-            growth = _slope_ratio(val[idx[-5:]])
-            if np.isfinite(growth):
-                rows.append((str(code), pd.Timestamp(ann[i]), pd.Timestamp(end[i]), float(growth)))
-    if not rows:
-        return empty
-    return pd.DataFrame(rows, columns=["ts_code", "ann_date", "end_date", "value"])
+    def growth(values, end):
+        sample = [values[k] for k in sorted(values) if k <= end][-5:]
+        if len(sample) >= 4:
+            return _slope_ratio(np.asarray(sample, dtype=np.float64))
+    return version_events(fin, field, growth, annual=True)
 
 
 def ttm_from_ytd(fin: pd.DataFrame, field: str) -> pd.DataFrame:
-    """累计流量转 TTM：年报即当年，季报 = 本期累计 + 上年年报 - 上年同期累计。"""
-    empty = pd.DataFrame(columns=["ts_code", "ann_date", "end_date", "value"])
-    if fin is None or fin.empty or field not in fin.columns:
-        return empty
-    work = fin[["ts_code", "ann_date", "end_date", field]].copy()
-    work["ann_date"] = pd.to_datetime(work["ann_date"], errors="coerce")
-    work["end_date"] = pd.to_datetime(work["end_date"], errors="coerce")
-    work[field] = pd.to_numeric(work[field], errors="coerce")
-    work = work.dropna(subset=["ts_code", "ann_date", "end_date", field])
-    if work.empty:
-        return empty
-    work = work.sort_values(["ts_code", "end_date", "ann_date"])
-    work = work.drop_duplicates(["ts_code", "end_date"], keep="last")
-    rows: List[Tuple[str, pd.Timestamp, pd.Timestamp, float]] = []
-    for code, grp in work.groupby("ts_code", sort=False):
-        by_period = {}
-        for end, ann, value in zip(
-            grp["end_date"].to_numpy(),
-            grp["ann_date"].to_numpy(),
-            grp[field].to_numpy(dtype=np.float64),
-        ):
-            stamp = pd.Timestamp(end)
-            by_period[(int(stamp.year), int(stamp.month))] = (
-                pd.Timestamp(ann),
-                stamp,
-                float(value),
-            )
-        for (year, month), (ann, stamp, ytd) in by_period.items():
-            if not np.isfinite(ytd):
-                continue
-            if month == 12:
-                rows.append((str(code), ann, stamp, ytd))
-                continue
-            annual = by_period.get((year - 1, 12))
-            prev = by_period.get((year - 1, month))
-            if annual is None or prev is None:
-                continue
-            if annual[0] > ann or prev[0] > ann:
-                continue
-            rows.append((str(code), ann, stamp, ytd + annual[2] - prev[2]))
-    if not rows:
-        return empty
-    return pd.DataFrame(rows, columns=["ts_code", "ann_date", "end_date", "value"])
+    return ttm_events(fin, field)
 
 
 def _events_to_wide(
@@ -580,8 +517,8 @@ class StyleEngine:
         self._industries = industries
         self._industry_panel: Optional[pd.DataFrame] = None
         self._sector_names = sector_names
-        self._cache: Dict[str, pd.DataFrame] = {}
-        self._pit: Dict[str, pd.DataFrame] = {}
+        self._cache = PanelCache()
+        self._pit = PanelCache()
         self._memo_lock = threading.RLock()
         self._fin: Optional[pd.DataFrame] = None
         self._fin_loaded = False
@@ -884,7 +821,7 @@ class StyleEngine:
             if not db_path:
                 self._fin = pd.DataFrame()
                 return self._fin
-            frame = read_financial_indicator_raw()
+            frame = read_financial_indicator_raw().copy()
         if frame is None or frame.empty:
             self._fin = pd.DataFrame()
             return self._fin
@@ -893,7 +830,7 @@ class StyleEngine:
         frame["ts_code"] = frame["ts_code"].astype(str)
         for name in _RATIO_FIELDS:
             if name in frame.columns:
-                frame[name] = scale_percent_ratio(frame[name])
+                frame[name] = pd.to_numeric(frame[name], errors="coerce") / 100.0
         self._fin = frame
         return frame
 
@@ -1047,6 +984,7 @@ def get_prepared_engine(
         return engine
 
 
+@register_cleanup
 def clear_prepared_engine() -> None:
     with _CACHE_LOCK:
         _ENGINE_CACHE.clear()

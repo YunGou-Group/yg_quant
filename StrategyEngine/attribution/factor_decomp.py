@@ -165,6 +165,7 @@ def factor_attribution(
     specific_returns: Any = None,
     *,
     actual_active_returns: Any = None,
+    uncovered_returns: Any = None,
     tolerance: float = 1e-10,
 ) -> pd.DataFrame:
     """Attribute stock active return to supplied factor and specific returns.
@@ -246,6 +247,13 @@ def factor_attribution(
             }
         )
         result = pd.concat([result, specific_rows], ignore_index=True)
+
+    uncovered = _as_frame(uncovered_returns)
+    if not uncovered.empty:
+        uncovered = uncovered[["period", "contribution"]].copy()
+        uncovered["factor"] = "Uncovered"
+        uncovered["component_type"] = "uncovered"
+        result = pd.concat([result, uncovered], ignore_index=True)
 
     reconciliations: List[Dict[str, Any]] = []
     if actual_active_returns is not None:

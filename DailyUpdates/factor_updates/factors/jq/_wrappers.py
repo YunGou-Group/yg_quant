@@ -45,6 +45,11 @@ def _make(
         lookback_days = int(lookback)
         _jq_key = key
 
+        cache_group = "jq"
+
+        def calculate_panel(self, data: pd.DataFrame) -> pd.DataFrame:
+            return extract(data, self._jq_key, as_panel=True)
+
         def calculate(
             self, data: pd.DataFrame, start_date: Optional[str] = None
         ) -> pd.DataFrame:

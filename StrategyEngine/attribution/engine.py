@@ -438,6 +438,7 @@ def run_attribution(payload: Mapping[str, Any], *, tolerance: float = 1e-10) -> 
                 factor_returns_data,
                 specific,
                 actual_active_returns=actual_factor,
+                uncovered_returns=factor_map.get("uncovered_returns"),
                 tolerance=tolerance,
             )
             _collect_frame_metadata(factor_frame, quality_warnings, reconciliations)

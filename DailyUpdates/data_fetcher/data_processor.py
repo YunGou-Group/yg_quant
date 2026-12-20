@@ -4,10 +4,15 @@
 
 from typing import Dict, Mapping, Optional, Set
 
+import logging
+
 import numpy as np
 import pandas as pd
 
 from DailyUpdates.data_fetcher.preprocessing.market_bars import sanitize_market_bars
+
+
+logger = logging.getLogger(__name__)
 
 
 class DataProcessor:
@@ -47,7 +52,12 @@ class DataProcessor:
         *,
         prev_adj: Optional[pd.Series] = None,
     ) -> pd.DataFrame:
-        """统一股票代码、日期和字段格式，再按入库规则置空脏点。"""
+        """安装单表时也执行清洗。合并多表时只在得到官方限价之后清洗一次。"""
+        selected = self._normalize_keys(df, dataset_name, config)
+        return self.sanitize_frame(selected, prev_adj=prev_adj) if not selected.empty else selected
+
+    @staticmethod
+    def _normalize_keys(df: pd.DataFrame, dataset_name: str, config: dict) -> pd.DataFrame:
         del dataset_name
         if df.empty:
             return df
@@ -85,7 +95,7 @@ class DataProcessor:
         selected = df.loc[:, keep_columns]
         if not isinstance(selected, pd.DataFrame):
             selected = selected.to_frame()
-        return self.sanitize_frame(selected, prev_adj=prev_adj)
+        return selected
 
     def merge_and_fill(
         self,
@@ -103,23 +113,23 @@ class DataProcessor:
 
         for dataset_name, df in dataset_dfs.items():
             if df.empty:
-                print(f"数据集 {dataset_name} 为空，跳过合并")
+                logger.debug(f"数据集 {dataset_name} 为空，跳过合并")
                 continue
             if _is_index_frame(df):
                 index_datasets[dataset_name] = df
-                print(f"数据集 {dataset_name} 识别为指数数据")
+                logger.debug(f"数据集 {dataset_name} 识别为指数数据")
             else:
                 stock_datasets[dataset_name] = df
-                print(f"数据集 {dataset_name} 识别为股票数据")
+                logger.debug(f"数据集 {dataset_name} 识别为股票数据")
 
         result_df = _outer_merge_frames(stock_datasets)
         if index_datasets:
-            print("处理指数数据，先合并内部数据集...")
+            logger.debug("处理指数数据，先合并内部数据集...")
             merged_index_df = _outer_merge_frames(index_datasets)
             if merged_index_df is not None and not merged_index_df.empty:
-                print(f"将合并后的指数数据追加到结果中，指数数据行数: {len(merged_index_df)}")
+                logger.debug(f"将合并后的指数数据追加到结果中，指数数据行数: {len(merged_index_df)}")
                 result_df = pd.concat([result_df, merged_index_df], ignore_index=True)
-                print(f"指数数据已追加，总结果行数: {len(result_df)}")
+                logger.debug(f"指数数据已追加，总结果行数: {len(result_df)}")
 
         if not result_df.empty and current_stocks:
             stock_col = "symbol" if "symbol" in result_df.columns else (
@@ -129,7 +139,7 @@ class DataProcessor:
                 existing_stocks = set(result_df[stock_col].astype(str).unique())
                 missing_stocks = current_stocks - existing_stocks
                 if missing_stocks:
-                    print(f"为缺失的 {len(missing_stocks)} 只股票填充NaN")
+                    logger.debug(f"为缺失的 {len(missing_stocks)} 只股票填充NaN")
                     date_col = "date" if "date" in result_df.columns else (
                         "trade_date" if "trade_date" in result_df.columns else None
                     )
@@ -145,12 +155,12 @@ class DataProcessor:
                                 missing_data.append(missing_row)
                         missing_df = pd.DataFrame(missing_data)
                         result_df = pd.concat([result_df, missing_df], ignore_index=True)
-                        print(f"已为缺失股票填充NaN，总行数: {len(result_df)}")
+                        logger.debug(f"已为缺失股票填充NaN，总行数: {len(result_df)}")
 
         if not result_df.empty:
             for field in all_fields:
                 if field not in result_df.columns:
-                    print(f"为缺失字段 {field} 填充NaN")
+                    logger.debug(f"为缺失字段 {field} 填充NaN")
                     result_df[field] = np.nan
 
         if not result_df.empty:
@@ -184,13 +194,21 @@ class DataProcessor:
         normalized: Dict[str, pd.DataFrame] = {}
         for name, frame in dataset_dfs.items():
             config = dataset_config.get(name) or {}
-            normalized[name] = self.normalize_dataframe(
-                frame, name, config, prev_adj=prev_adj
-            )
+            normalized[name] = self._normalize_keys(frame, name, config)
+            if config.get("api_name", name) == "stk_limit":
+                # 数据源可能也在 daily 返回限价，独立限价表优先。
+                normalized[name] = normalized[name].rename(columns={
+                    "up_limit": "_official_up_limit", "down_limit": "_official_down_limit"
+                })
         result_df = self.merge_and_fill(normalized, start_date, current_stocks, all_fields)
+        for field in ("up_limit", "down_limit"):
+            key = "_official_" + field
+            if key in result_df:
+                official = pd.to_numeric(result_df.pop(key), errors="coerce")
+                official = official.where(np.isfinite(official) & (official > 0))
+                result_df[field] = official.fillna(result_df[field]) if field in result_df else official
         result_df = self.sanitize_frame(result_df, prev_adj=prev_adj)
-        print(result_df)
-        print(f"合并后获取到 {len(result_df)} 条记录，字段: {list(result_df.columns)}")
+        logger.debug(f"合并后获取到 {len(result_df)} 条记录，字段: {list(result_df.columns)}")
         return result_df
 
 
@@ -203,9 +221,9 @@ def _outer_merge_frames(frames: Dict[str, pd.DataFrame]) -> pd.DataFrame:
             continue
         merge_keys = _merge_keys(merged, frame)
         if not merge_keys:
-            print(f"警告：数据集 {dataset_name} 无法确定合并键，跳过合并")
+            logger.warning(f"数据集 {dataset_name} 无法确定合并键，跳过合并")
             continue
-        print(f"合并数据集 {dataset_name}，使用合并键: {merge_keys}")
+        logger.debug(f"合并数据集 {dataset_name}，使用合并键: {merge_keys}")
         merged = pd.merge(
             merged,
             frame,
@@ -213,7 +231,7 @@ def _outer_merge_frames(frames: Dict[str, pd.DataFrame]) -> pd.DataFrame:
             how="outer",
             suffixes=("", f"_{dataset_name}"),
         )
-        print(f"合并数据集 {dataset_name}，结果行数: {len(merged)}")
+        logger.debug(f"合并数据集 {dataset_name}，结果行数: {len(merged)}")
     return merged if merged is not None else pd.DataFrame()
 
 

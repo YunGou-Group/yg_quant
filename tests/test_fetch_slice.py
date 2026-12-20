@@ -6,7 +6,6 @@ from DailyUpdates.data_fetcher.data_fetcher import DataFetcher, market_uses_rang
 from DailyUpdates.data_fetcher.data_source_base import DataSourceBase, FetchSlice
 from DailyUpdates.data_fetcher.dataset_installer import DatasetInstaller
 from DailyUpdates.data_fetcher.data_sources.akshare_data_source import AkshareDataSource
-from DailyUpdates.data_fetcher.data_sources.test_data_source import TestDataSource
 from DailyUpdates.data_fetcher.data_sources.tushare_data_source import TushareDataSource
 from DailyUpdates.data_fetcher.unified_scheduler import UnifiedScheduler
 
@@ -26,7 +25,7 @@ def test_source_classes_declare_slice_type():
     assert TushareDataSource.requires_token is True
     assert AkshareDataSource.fetch_slice is FetchSlice.BY_SYMBOL
     assert AkshareDataSource.uses_range_window() is True
-    assert TestDataSource.fetch_slice is FetchSlice.BY_SYMBOL
+    assert DataSourceBase.uses_range_window() is False
     assert _PanelSource.uses_range_window() is True
 
 

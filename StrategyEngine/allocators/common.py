@@ -66,8 +66,7 @@ def close_returns(ctx: DayContext, idx: np.ndarray, lookback: int) -> np.ndarray
     if idx.size < 1:
         return None
     need = max(3, int(lookback))
-    hist = ctx.history("close", need)
-    px = np.asarray(hist[:, idx], dtype=np.float64)
+    px = ctx.history("close", need, columns=idx)
     px = np.where(np.isfinite(px) & (px > 0), px, np.nan)
     filled = pd.DataFrame(px).ffill(limit=FILL_LIMIT).dropna(axis=0, how="any")
     min_rows = max(3, int(np.ceil(need * MIN_COVERAGE)))

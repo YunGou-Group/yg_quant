@@ -462,7 +462,7 @@ class DatasetInstaller:
                     }
                     if missing and set(missing) <= optional:
                         logger.warning(
-                            "缺失指数 %s 为 optional 且源无成分，跳过回填",
+                            "缺失指数 {} 为 optional 且源无成分，跳过回填",
                             missing,
                         )
                     else:
@@ -570,7 +570,7 @@ class DatasetInstaller:
                     for d in missing
                 ):
                     logger.info(
-                        "%s ~ %s 场内基金日线未就绪，跳过（不视为失败）",
+                        "{} ~ {} 场内基金日线未就绪，跳过（不视为失败）",
                         span_start,
                         span_end,
                     )
@@ -595,7 +595,7 @@ class DatasetInstaller:
             if raw is None or raw.empty:
                 if ymd >= today:
                     skipped_unready.append(trade_date)
-                    logger.info("%s 场内基金日线未就绪，跳过", ymd)
+                    logger.info("{} 场内基金日线未就绪，跳过", ymd)
                 else:
                     failed.append(trade_date)
                 continue
@@ -603,9 +603,9 @@ class DatasetInstaller:
             if pause > 0:
                 time.sleep(pause)
         if skipped_unready:
-            logger.info("未就绪交易日已跳过: %s", skipped_unready)
+            logger.info("未就绪交易日已跳过: {}", skipped_unready)
         if failed:
-            logger.error("ETF 预期交易日写入 0 行: %s", failed)
+            logger.error("ETF 预期交易日写入 0 行: {}", failed)
             return False
         logger.info(f"{dataset_name} 写入完成，共 {written_total} 行")
         return True

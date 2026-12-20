@@ -3,12 +3,13 @@
 
 from __future__ import annotations
 
-import os
-
 import numpy as np
 import pytest
 
 from FactorEvaluates.batch.batch_eval_runner import BatchEvalRunner
+from FactorEvaluates.batch.resource.estimator import BatchCost, GiB
+from FactorEvaluates.batch.resource.monitor import Memory, memory
+from FactorEvaluates.batch.resource.planner import Planner, Policy
 from FactorEvaluates.matrix_utils import rank_cols
 
 
@@ -63,34 +64,36 @@ def test_plan_metrics_need_daily_corr():
     assert planned2["need_daily_corr"] is False
 
 
-def test_fit_workers_respects_explicit_request():
-    class _Store:
-        dates = ["d"] * 4000
-        symbols = ["s"] * 5000
-        fwd = {5: None}
-        style = {f"s{i}": None for i in range(9)}
-        x_t = None
-
-    # 显式指定不再被内存预算压掉
-    assert BatchEvalRunner._fit_workers(_Store(), batch_size=32, requested=12) == 12
+@pytest.fixture
+def large_batch(monkeypatch):
+    monkeypatch.setattr("FactorEvaluates.batch.resource.planner.os.cpu_count", lambda: 24)
+    monkeypatch.setattr("FactorEvaluates.batch.resource.planner.psutil.cpu_count", lambda logical: 16)
+    return BatchCost(4000, 5000, 300, 1, True, 60, 5000)
 
 
-def test_fit_workers_auto_respects_ram_budget():
-    class _Store:
-        dates = ["d"] * 4000
-        symbols = ["s"] * 5000
-        fwd = {5: None}
-        style = {f"s{i}": None for i in range(9)}
-        x_t = np.zeros((4000, 5000, 40), dtype=np.float32)
+def test_fit_workers_respects_explicit_request(large_batch):
+    ample = Memory(64 * GiB, 48 * GiB)
+    limited = Memory(32 * GiB, 9 * GiB)
+    plan = Planner(Policy(), large_batch, 32, 12, ample)
+    assert plan.fresh(ample, 32) == 12
+    assert 1 <= plan.fresh(limited, 32) < 12
 
-    workers = BatchEvalRunner._fit_workers(_Store(), batch_size=32, requested=0)
-    assert 1 <= workers <= (os.cpu_count() or 4)
-    # 自动模式在带 X_T 时不应默认拉满
-    assert workers <= 16
+
+def test_fit_workers_auto_respects_ram_budget(large_batch):
+    # The measured baseline already includes X_T and all other resident arrays.
+    available = Memory(32 * GiB, 14 * GiB)
+    plan = Planner(Policy(), large_batch, 32, 0, available)
+    workers = plan.fresh(available, 32)
+    assert 1 < workers < 16
+    free, _ = available.remaining(plan.policy.target)
+    assert workers == (free - large_batch.fixed(32)) // plan.worker.physical
 
 
 def test_available_ram_bytes_positive():
-    assert BatchEvalRunner._available_ram_bytes() > 1024 ** 3
+    snapshot = memory()
+    assert 0 < snapshot.available <= snapshot.total
+    if snapshot.commit_limit:
+        assert 0 <= snapshot.commit_free <= snapshot.commit_limit
 
 
 def test_resolve_metrics_skips_xt_by_default():

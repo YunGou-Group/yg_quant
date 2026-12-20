@@ -16,12 +16,15 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 import numpy as np
+
+from DataStore.returns import ENTRY_LAG
 import pandas as pd
 
 from DailyUpdates.factor_updates.base_factor import BaseFactor
 from DailyUpdates.factor_updates.factors.jq._panel import stock_frame, to_wide, wide_to_long
 from DailyUpdates.storage.bin_storage import BinStorage, normalize_symbol
 from Strategies._factor_combo import parse_factor_list
+from Strategies._rank_sampling import RankOptions
 from Strategies.lgbm import (
     DEFAULT_BLEND,
     DEFAULT_HORIZON,
@@ -53,9 +56,9 @@ class LgbmCombo8Factor(BaseFactor):
     name = "lgbm_combo_8"
     description = (
         "LGBM 合成：MAC60 + S/P - MF20 + alpha042 + chip_low_deposit "
-        "+ alpha074/055/080；LambdaRank blend=0.45 smooth=0.40，每 20 日重拟合"
+        f"+ alpha074/055/080；LambdaRank blend={DEFAULT_BLEND} smooth={DEFAULT_SMOOTH}，每 20 日重拟合"
     )
-    dependencies: List[str] = ["close"]
+    dependencies: List[str] = ["open"]
     factor_dependencies: List[str] = [name for name, _sign in parse_factor_list(LEGS_SPEC)]
     role = "alpha"
     stage = "candidate"
@@ -83,17 +86,17 @@ class LgbmCombo8Factor(BaseFactor):
     ) -> pd.DataFrame:
         if data is None or data.empty:
             return pd.DataFrame(columns=["ts_code", "trade_date", "factor_value"])
-        if "close" not in data.columns:
-            raise ValueError("lgbm_combo_8 需要行情字段 close")
+        if "open" not in data.columns:
+            raise ValueError("lgbm_combo_8 需要行情字段 open")
 
-        close = to_wide(stock_frame(data), "close")
-        close.columns = [normalize_symbol(str(col)) for col in close.columns]
-        close = close.loc[:, ~pd.Index(close.columns).duplicated()].sort_index()
-        if close.empty:
+        opens = to_wide(stock_frame(data), "open")
+        opens.columns = [normalize_symbol(str(col)) for col in opens.columns]
+        opens = opens.loc[:, ~pd.Index(opens.columns).duplicated()].sort_index()
+        if opens.empty:
             return pd.DataFrame(columns=["ts_code", "trade_date", "factor_value"])
 
-        dates = pd.Index(list(close.index), name="trade_date")
-        symbols = pd.Index(list(close.columns), name="ts_code")
+        dates = pd.Index(list(opens.index), name="trade_date")
+        symbols = pd.Index(list(opens.columns), name="ts_code")
         store = self._bin_store()
         names = [name for name, _ in self.legs]
         panels: Dict[str, pd.DataFrame] = store.read_factor_panels(
@@ -108,17 +111,17 @@ class LgbmCombo8Factor(BaseFactor):
                 "lgbm_combo_8 缺少已入库子因子，请先更新: " + ", ".join(missing)
             )
 
-        close_arr = close.reindex(index=dates, columns=symbols).to_numpy(
+        opens_arr = opens.reindex(index=dates, columns=symbols).to_numpy(
             dtype=np.float64, copy=False
         )
-        mask = np.isfinite(close_arr)
+        mask = np.isfinite(opens_arr)
         factor_arrs = [
             _align_wide(panels[name], dates, symbols).to_numpy(dtype=np.float64, copy=False)
             for name in names
         ]
         signs = [sign for _, sign in self.legs]
-        need = int(self.lookback) + int(self.horizon)
-        n_dates, n_sym = close_arr.shape
+        need = int(self.lookback) + int(self.horizon) + ENTRY_LAG
+        n_dates, n_sym = opens_arr.shape
         if n_dates < need:
             self._get_logger().warning(
                 "lgbm_combo_8 行情不足 lookback+horizon=%s（实际 %s 日）",
@@ -154,11 +157,13 @@ class LgbmCombo8Factor(BaseFactor):
                 raw, _model = combine_scores_lgbm(
                     [arr[sl] for arr in factor_arrs],
                     signs,
-                    close_arr[sl],
+                    opens_arr[sl][ENTRY_LAG:],
                     mask[sl],
                     lookback=self.lookback,
                     horizon=self.horizon,
                     blend=self.blend,
+                    # Keep the published factor stable when backtest defaults change.
+                    rank_options=RankOptions(sampling="tails", cap=512, jobs=1),
                 )
                 if (
                     last_score is not None

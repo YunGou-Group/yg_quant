@@ -42,6 +42,8 @@ from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from .factor_packing import PackingPlan
+
 logger = logging.getLogger("BinStorage")
 
 _FLOAT32 = np.dtype("<f4")
@@ -53,7 +55,7 @@ _LAYOUT_HEADER = struct.Struct("<4s4Q32s32s32s")
 
 def write_array_all(fd: int, values: np.ndarray, dtype: np.dtype) -> None:
     """Write a complete numeric array, handling short ``os.write`` calls."""
-    blob = memoryview(np.asarray(values, dtype=dtype).tobytes())
+    blob = memoryview(np.ascontiguousarray(values, dtype=dtype).reshape(-1)).cast("B")
     written = 0
     while written < len(blob):
         n = os.write(fd, blob[written:])
@@ -62,16 +64,16 @@ def write_array_all(fd: int, values: np.ndarray, dtype: np.dtype) -> None:
         written += n
 
 
-def read_array_file(path: Path, dtype: np.dtype, count: int) -> np.ndarray:
+def read_array_file(path: Path, dtype: np.dtype, count: int, *, offset: int = 0) -> np.ndarray:
     """Read exactly ``count`` values from a raw packed payload."""
     count = int(count)
-    expected = count * int(dtype.itemsize)
+    expected = (count + offset) * int(dtype.itemsize)
     if not path.is_file():
         raise ValueError(f"载荷不存在: {path}")
     size = path.stat().st_size
     if size < expected:
         raise ValueError(f"载荷 {path} 只有 {size} 字节，期望至少 {expected}")
-    values = np.fromfile(path, dtype=dtype, count=count)
+    values = np.fromfile(path, dtype=dtype, count=count, offset=offset * dtype.itemsize)
     if values.size != count:
         raise ValueError(f"载荷 {path} 读取 {values.size} 个值，期望 {count}")
     return values
@@ -287,13 +289,19 @@ class BinStorage:
         self._columns_cache: Optional[List[Column]] = None
         self._delist_cache: Optional[Dict[int, str]] = None
         self._delist_lines_cache: Optional[List[str]] = None
+        self._packing_cache = None
 
-    def _safe_factor_name(self, factor_name: str) -> str:
+    @staticmethod
+    def _safe_factor_name(factor_name: str) -> str:
         return "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in factor_name)
 
     def _factor_paths(self, factor_name: str) -> Tuple[Path, Path]:
-        stem = self._safe_factor_name(factor_name)
-        return self.features_dir / f"{stem}.f32", self.features_dir / f"{stem}.layout"
+        return self.feature_paths(self.root, factor_name)
+
+    @classmethod
+    def feature_paths(cls, root: Path, factor_name: str) -> Tuple[Path, Path]:
+        stem = cls._safe_factor_name(factor_name)
+        return root / "features" / f"{stem}.f32", root / "features" / f"{stem}.layout"
 
     def _calendar_slice(
         self, calendar: Sequence[str], start_date: Optional[str], end_date: Optional[str]
@@ -386,6 +394,8 @@ class BinStorage:
         rows: int,
         n_symbols: int,
         price_adjust: Optional[str] = None,
+        processed_through=None,
+        last_valid_date=None,
     ) -> None:
         prev = self._meta.get(factor_name) or {}
         rec = {
@@ -398,6 +408,9 @@ class BinStorage:
         adj = price_adjust if price_adjust is not None else prev.get("price_adjust")
         if adj:
             rec["price_adjust"] = str(adj)
+        if processed_through:
+            rec.update(processed_through=processed_through, last_valid_date=last_valid_date,
+                       status="ok" if rows else "no_values")
         self._meta[factor_name] = rec
         self._commit_meta(changed=[factor_name])
 
@@ -637,14 +650,19 @@ class BinStorage:
         columns: Sequence[Column],
         delist: Dict[int, str],
     ) -> None:
-        used_cols = columns[: layout.n_columns]
-        for day_i in range(layout.n_days):
-            width = int(layout.indptr[day_i + 1] - layout.indptr[day_i])
-            expected = int(listed_mask(calendar[day_i], used_cols, delist).sum())
-            if width != expected:
-                raise ValueError(
-                    f"第 {day_i} 天 {calendar[day_i]} 行宽 {width} != 仍上市 {expected}"
-                )
+        # All published rows are checked, including dates outside the requested slice.
+        cols = columns[:layout.n_columns]
+        days = pd.Index(calendar[:layout.n_days])
+        first = days.searchsorted([c.list_date for c in cols])
+        last = days.searchsorted([delist.get(c.slot, "9999-12-31") for c in cols])
+        changes = np.bincount(first, minlength=len(days) + 1)
+        changes -= np.bincount(np.maximum(first, last), minlength=len(days) + 1)
+        expected = changes[:-1].cumsum()
+        widths = np.diff(layout.indptr)
+        bad = np.flatnonzero(widths != expected)
+        if bad.size:
+            i = int(bad[0])
+            raise ValueError(f"第 {i} 天 {calendar[i]} 行宽 {widths[i]} != 仍上市 {expected[i]}")
 
     def _read_layout(self, factor_name: str) -> Optional[FactorLayout]:
         _f32, layout_path = self._factor_paths(factor_name)
@@ -652,13 +670,11 @@ class BinStorage:
             return None
         return _parse_layout(layout_path.read_bytes())
 
-    def _load_published(
-        self, factor_name: str
-    ) -> Tuple[FactorLayout, np.ndarray, List[str], List[Column], Dict[int, str], List[str]]:
+    def _published_axes(self, factor_name: str, *, axes=None):
         layout = self._read_layout(factor_name)
         if layout is None:
             raise ValueError(f"因子 {factor_name} 没有 layout")
-        calendar, columns, _delist, delist_lines = self._axis_snapshot()
+        calendar, columns, _delist, delist_lines = self._axis_snapshot() if axes is None else axes
         published_delist = self._delist_prefix(delist_lines, layout.n_delist)
         self._verify_axis_hashes(layout, calendar, columns, delist_lines)
         self._verify_row_widths(
@@ -672,7 +688,13 @@ class BinStorage:
             raise ValueError(
                 f"因子 {factor_name} 载荷 {n_file} 短于 layout.n_floats {layout.n_floats}"
             )
-        payload = read_array_file(f32_path, _FLOAT32, layout.n_floats)
+        return layout, calendar, columns, published_delist, delist_lines, f32_path
+
+    def _load_published(
+        self, factor_name: str
+    ) -> Tuple[FactorLayout, np.ndarray, List[str], List[Column], Dict[int, str], List[str]]:
+        layout, calendar, columns, published_delist, delist_lines, path = self._published_axes(factor_name)
+        payload = read_array_file(path, _FLOAT32, layout.n_floats)
         return layout, payload, calendar, columns, published_delist, delist_lines
 
     def _pack_days(
@@ -1058,6 +1080,65 @@ class BinStorage:
                         pass
             raise
 
+    def clear_packing_cache(self) -> None:
+        self._packing_cache = None
+
+    def _write_rebuild(
+        self, factor_name: str, data: pd.DataFrame, processed_through: str,
+        price_adjust: Optional[str], *, panel: bool,
+    ) -> Optional[int]:
+        """仅用于已预对齐的整段替换。长表无法直接映射时，写盘前返回 None。"""
+        started = time.perf_counter()
+        calendar, columns, delist, lines = self._axis_snapshot()
+        if processed_through not in calendar:
+            if panel:
+                raise ValueError("宽表处理截止日不在交易日历内")
+            return None
+        days = calendar[:calendar.index(processed_through) + 1]
+        key = (days, columns, lines)
+        cached = self._packing_cache
+        if cached is None or cached[0] != key:
+            plan = PackingPlan(
+                days, [c.symbol for c in columns], [c.list_date for c in columns],
+                [delist.get(c.slot, "9999-12-31") for c in columns],
+            )
+            self._packing_cache = (key, plan)
+        else:
+            plan = cached[1]
+        if panel:
+            data = data.copy(deep=False)
+            data.columns = [normalize_symbol(c) for c in data.columns]
+            data.index = _normalize_dates(pd.Series(data.index)).to_numpy()
+            packed = plan.pack_panel(data)
+        else:
+            packed = plan.pack_long(data)
+            if packed is None:
+                return None
+        writing = time.perf_counter()
+        self._write_payload(self._factor_paths(factor_name)[0], packed.values)
+        self._publish_layout(factor_name, calendar, columns, lines, plan.indptr)
+        self._set_factor_meta(
+            factor_name, min_date=packed.min_date, max_date=processed_through,
+            rows=packed.rows, n_symbols=len(columns), price_adjust=price_adjust,
+            processed_through=processed_through, last_valid_date=packed.last_valid_date,
+        )
+        logger.info(
+            "Bin 全量写入 %s rows=%s days=%s pack=%.3fs publish=%.3fs",
+            factor_name, packed.rows, len(days), writing - started, time.perf_counter() - writing,
+        )
+        return packed.rows
+
+    def write_factor_panel(
+        self, factor_name: str, panel: pd.DataFrame, *, processed_through: str,
+        price_adjust: Optional[str] = None,
+    ) -> int:
+        """以日期×股票宽表完整替换因子。日历和股票须预先注册。"""
+        rows = self._write_rebuild(
+            factor_name, panel, processed_through, price_adjust, panel=True,
+        )
+        assert rows is not None
+        return rows
+
     def upsert_factor_data(
         self,
         factor_name: str,
@@ -1066,27 +1147,48 @@ class BinStorage:
         price_adjust: Optional[str] = None,
         *,
         align_axis: bool = True,
+        processed_through: Optional[str] = None,
     ) -> int:
-        if data is None or data.empty:
+        # Only a successful updater can explicitly publish an empty interval.
+        if processed_through and data is not None and data.empty:
+            data = pd.DataFrame(columns=["ts_code", "trade_date", "factor_value"])
+        elif data is None or data.empty:
             return 0
         required = {"ts_code", "trade_date", "factor_value"}
         if not required.issubset(data.columns):
             raise ValueError(f"因子数据必须包含字段: {sorted(required)}")
+
+        if replace and not align_axis and processed_through:
+            rows = self._write_rebuild(
+                factor_name, data, processed_through, price_adjust, panel=False,
+            )
+            if rows is not None:
+                return rows
 
         frame = data.loc[:, list(required)].copy()
         frame["ts_code"] = _normalize_codes(frame["ts_code"])
         frame["trade_date"] = _normalize_dates(frame["trade_date"])
         frame["factor_value"] = pd.to_numeric(frame["factor_value"], errors="coerce")
         frame = frame.dropna(subset=["ts_code", "trade_date"])
-        if frame.empty:
+        if frame.empty and not processed_through:
             return 0
         frame = frame.drop_duplicates(["ts_code", "trade_date"], keep="last")
-        written_values = int(frame["factor_value"].notna().sum())
-        if written_values == 0:
+        frame["factor_value"] = frame["factor_value"].replace([np.inf, -np.inf], np.nan)
+        finite = frame["factor_value"].notna()
+        written_values = int(finite.sum())
+        if written_values == 0 and not processed_through:
             logger.error("因子 %s 全为 NaN，拒绝写入并推进水位", factor_name)
             return 0
 
         dates_in = sorted(frame["trade_date"].unique())
+        last_valid_date = str(frame.loc[finite, "trade_date"].max()) if written_values else None
+        if processed_through:
+            if dates_in and dates_in[-1] > processed_through:
+                raise ValueError("因子值超过已处理日期")
+            if not dates_in or dates_in[-1] < processed_through:
+                dates_in.append(processed_through)
+            if not replace and not written_values:
+                last_valid_date = self._meta.get(factor_name, {}).get("last_valid_date")
         calendar = self.ensure_calendar(dates_in) if align_axis else self.read_calendar()
         if not calendar:
             raise ValueError("没有交易日历，无法写入因子")
@@ -1099,6 +1201,8 @@ class BinStorage:
                 float(row.factor_value) if pd.notna(row.factor_value) else np.nan
             )
 
+        if processed_through:
+            values.setdefault(processed_through, {})
         columns = self.read_columns()
         delist = self.read_delist()
         delist_lines = self._delist_lines()
@@ -1107,7 +1211,7 @@ class BinStorage:
 
         if replace or is_new or existing_layout is None:
             existing = None
-            if replace and existing_layout is not None:
+            if replace and existing_layout is not None and not processed_through:
                 try:
                     loaded = self._load_published(factor_name)
                     existing = (loaded[0], loaded[1], loaded[4])
@@ -1192,6 +1296,8 @@ class BinStorage:
             rows=written_values,
             n_symbols=len(columns),
             price_adjust=price_adjust,
+            processed_through=processed_through,
+            last_valid_date=last_valid_date,
         )
         published = self._read_layout(factor_name)
         logger.info(
@@ -1240,10 +1346,21 @@ class BinStorage:
                 max_date = last_kept
             rec = dict(prev)
             rec["max_date"] = max_date
+            if rec.get("processed_through"):
+                rec["processed_through"] = max_date
+                if (rec.get("last_valid_date") or "") >= start:
+                    rec["last_valid_date"] = None
+                rec.pop("status", None)
             self._meta[name] = rec
             self._commit_meta(changed=[name])
             changed[name] = last_kept
         return changed
+
+    def factor_info(self, factor_name: str) -> dict:
+        meta = self._meta.get(factor_name, {})
+        return {key: meta.get(key) for key in (
+            "processed_through", "last_valid_date", "status", "price_adjust", "layout"
+        )}
 
     def get_factor_latest_date(self, factor_name: str) -> Optional[str]:
         """该因子上次写入的水位，只看 meta，不用日历轴最后一天。
@@ -1290,58 +1407,6 @@ class BinStorage:
             logger.info("已删下线因子: %s (rows=%s)", factor_name, rows_by_name[factor_name])
         self._commit_meta(removed=unique)
         return rows_by_name
-
-    def _expand_panel(
-        self,
-        payload: np.ndarray,
-        layout: FactorLayout,
-        calendar: Sequence[str],
-        columns: Sequence[Column],
-        delist: Dict[int, str],
-        start_i: int,
-        end_i: int,
-        wanted: Optional[set],
-    ) -> pd.DataFrame:
-        used_cols = columns[: layout.n_columns]
-        symbols = [col.symbol for col in used_cols]
-        if wanted is not None:
-            col_keep = [i for i, sym in enumerate(symbols) if sym in wanted]
-            out_symbols = [symbols[i] for i in col_keep]
-        else:
-            col_keep = list(range(len(symbols)))
-            out_symbols = symbols
-        n = end_i - start_i + 1
-        matrix = np.full((n, len(out_symbols)), np.nan, dtype=_FLOAT32)
-        if not out_symbols:
-            return pd.DataFrame(
-                index=pd.Index(calendar[start_i : end_i + 1], name="trade_date")
-            )
-        slot_to_out = {used_cols[i].slot: j for j, i in enumerate(col_keep)}
-        day_i = start_i
-        while day_i <= end_i:
-            if day_i >= layout.n_days:
-                break
-            day = calendar[day_i]
-            mask = listed_mask(day, used_cols, delist)
-            width = int(layout.indptr[day_i + 1] - layout.indptr[day_i])
-            run_end = day_i + 1
-            while run_end <= end_i and run_end < layout.n_days:
-                other = listed_mask(calendar[run_end], used_cols, delist)
-                if not np.array_equal(mask, other):
-                    break
-                run_end += 1
-            run_n = run_end - day_i
-            start = int(layout.indptr[day_i])
-            stop = int(layout.indptr[run_end])
-            block = payload[start:stop].reshape(run_n, width)
-            listed_slots = [col.slot for col, keep in zip(used_cols, mask.tolist()) if keep]
-            dest = [slot_to_out[s] for s in listed_slots if s in slot_to_out]
-            src = [k for k, s in enumerate(listed_slots) if s in slot_to_out]
-            if dest:
-                matrix[day_i - start_i : run_end - start_i, dest] = block[:, src]
-            day_i = run_end
-        index = pd.Index(calendar[start_i : end_i + 1], name="trade_date")
-        return pd.DataFrame(matrix, index=index, columns=out_symbols)
 
     def read_factor_data(
         self,
@@ -1390,7 +1455,9 @@ class BinStorage:
         names = [str(name) for name in factor_names if str(name)]
         if not names:
             return {}
-        calendar = self.read_calendar()
+        # One consistent axis snapshot per bulk read. Validate each layout against it.
+        axes = self._axis_snapshot()
+        calendar = axes[0]
         if not calendar:
             return {name: pd.DataFrame() for name in names}
         start_i, end_i = self._calendar_slice(calendar, start_date, end_date)
@@ -1398,12 +1465,24 @@ class BinStorage:
             return {name: pd.DataFrame() for name in names}
         wanted = {normalize_symbol(str(s)) for s in symbols} if symbols else None
         out: Dict[str, pd.DataFrame] = {}
+        plan = previous = None
+        index = pd.Index(calendar[start_i:end_i + 1], name="trade_date")
         for name in names:
             try:
-                layout, payload, cal, columns, delist, _lines = self._load_published(name)
+                layout, cal, columns, delist, _, path = self._published_axes(name, axes=axes)
+                if cal[start_i:end_i + 1] != list(index):
+                    raise ValueError("读取期间日历已变化")
+                signature = (layout.columns_hash, layout.delist_hash)
+                if signature != previous:
+                    used = columns[:layout.n_columns]
+                    plan = PackingPlan(index, [c.symbol for c in used], [c.list_date for c in used],
+                                       [delist.get(c.slot, "9999-12-31") for c in used])
+                    previous = signature
+                start = min(start_i, layout.n_days)
+                end = min(end_i + 1, layout.n_days)
+                offset, stop = int(layout.indptr[start]), int(layout.indptr[end])
+                values = read_array_file(path, _FLOAT32, stop - offset, offset=offset)
+                out[name] = plan.unpack(values, end - start, wanted)
             except ValueError as exc:
                 raise ValueError(f"拒绝读取因子 {name}: {exc}") from exc
-            out[name] = self._expand_panel(
-                payload, layout, cal, columns, delist, start_i, end_i, wanted
-            )
         return out

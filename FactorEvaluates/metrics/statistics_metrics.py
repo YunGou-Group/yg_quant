@@ -135,13 +135,14 @@ class FactorAutocorrMetric(BaseMetric):
         out = {f"factor_autocorr_{lag}d": np.full(p, np.nan, dtype=np.float64) for lag in AUTOCORR_LAGS}
         ranks = batch_ctx.intermediates.get("factor_ranks_full")
         ring = batch_ctx.intermediates.get("rank_ring")
+        head = int(batch_ctx.intermediates.get("rank_head", 0))
         if ranks is None or ring is None:
             return out
         min_obs = int(params.get("min_obs", batch_ctx.min_obs or 10))
         for lag in AUTOCORR_LAGS:
             if lag > int(ring.shape[0]):
                 continue
-            out[f"factor_autocorr_{lag}d"] = pearson_cols(ranks, ring[lag - 1], min_obs=min_obs)
+            out[f"factor_autocorr_{lag}d"] = pearson_cols(ranks, ring[(head + lag - 1) % len(ring)], min_obs=min_obs)
         return out
 
     def compute(self, ctx: EvalContext, params: Mapping[str, Any]) -> MetricResult:

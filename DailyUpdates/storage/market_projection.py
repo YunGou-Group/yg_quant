@@ -3,9 +3,10 @@
 """SQLite ``market_data`` 的股票日频 float64 面板投影。
 
 SQLite 是唯一真源。投影按 epoch 保存只追加 payload；每次发布生成不可变
-commit（layout + manifest），最后原子切换 ``CURRENT``。历史修正或轴变化
-重建新 epoch，普通尾部增量复用当前 epoch。进程崩溃只暴露完整旧版本或
-完整新版本；不额外做掉电级刷盘。
+commit（axes + layout + manifest），最后原子切换 ``CURRENT``。历史修正、字段变化，
+或新股票插进已有列、上市日落在已发布日期上时，重建新 epoch。新股票接在轴尾
+且不改变已发布行宽时，沿当前 epoch 追加。进程崩溃只暴露完整旧版本或完整新版本；
+不额外做掉电级刷盘。
 """
 
 from __future__ import annotations
@@ -41,6 +42,8 @@ from .bin_storage import (
 
 logger = logging.getLogger("MarketProjection")
 
+_AXIS_FIELDS = frozenset({"list_date", "delist_date"})
+
 MARKET_PROJECTION_FIELDS: Tuple[str, ...] = (
     "open",
     "high",
@@ -69,7 +72,7 @@ MARKET_PROJECTION_FIELDS: Tuple[str, ...] = (
     "circ_mv",
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 PAYLOAD_DTYPE = np.dtype("<f8")
 
 
@@ -205,13 +208,20 @@ def load_manifest(root: Path, pointer: Optional[ProjectionPointer] = None) -> Di
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
         raise ProjectionError(f"行情投影 manifest 损坏: {path}") from exc
-    if int(data.get("schema_version", -1)) != SCHEMA_VERSION:
+    if int(data.get("schema_version", -1)) not in (1, SCHEMA_VERSION):
         raise ProjectionError(
             f"不支持的行情投影 schema_version={data.get('schema_version')}"
         )
     if data.get("epoch") != pointer.epoch or data.get("commit") != pointer.commit:
         raise ProjectionError("CURRENT 与 manifest 的 epoch/commit 不一致")
     return data
+
+
+def axes_directory(epoch_dir: Path, manifest: Mapping) -> Path:
+    """兼容旧投影。升级时保留 v1 的共享轴，后续版本独立保存。"""
+    if int(manifest["schema_version"]) == 1:
+        return epoch_dir / "axes"
+    return epoch_dir / "commits" / manifest["commit"] / "axes"
 
 
 class MarketProjectionWriter:
@@ -466,14 +476,14 @@ class MarketProjectionWriter:
                 os.close(fd)
         return np.asarray(indptr, dtype=_INT64)
 
+    @staticmethod
     def _write_axes(
-        self,
-        epoch_dir: Path,
+        commit_dir: Path,
         calendar: Sequence[str],
         columns: Sequence[Column],
         delist: Mapping[int, str],
     ) -> None:
-        axes = epoch_dir / "axes"
+        axes = commit_dir / "axes"
         axes.mkdir(parents=True, exist_ok=True)
         _atomic_write_text(axes / "calendar.txt", _serialize_lines(list(calendar)).decode())
         _atomic_write_text(
@@ -499,6 +509,7 @@ class MarketProjectionWriter:
         commit_dir = epoch_dir / "commits" / commit_id
         layouts_dir = commit_tmp / "layouts"
         layouts_dir.mkdir(parents=True, exist_ok=True)
+        self._write_axes(commit_tmp, calendar, columns, delist)
         layout = _layout(calendar, columns, delist, indptr)
         layout_blob = layout.dumps()
         field_meta: Dict[str, Dict] = {}
@@ -554,6 +565,7 @@ class MarketProjectionWriter:
             ),
         )
         return manifest
+
     def rebuild(
         self,
         fields: Optional[Sequence[str]] = None,
@@ -579,7 +591,6 @@ class MarketProjectionWriter:
                         raise ProjectionError("SQLite 没有可投影的股票行情")
                     if not columns:
                         raise ProjectionError("SQLite 没有可投影的股票轴")
-                    self._write_axes(epoch_tmp, calendar, columns, delist)
                     indptr = self._write_payloads(
                         connection,
                         epoch_tmp,
@@ -630,10 +641,41 @@ class MarketProjectionWriter:
         return False
 
     @staticmethod
+    def _pending_rewrites_published_rows(
+        pending: Sequence[Mapping], old_max: str
+    ) -> bool:
+        """行情修正落到已发布日期上才重写 payload。上市、退市登记交给轴检查。"""
+        for change in pending:
+            fields = {str(field) for field in change.get("fields") or ()}
+            if change.get("axis_dirty") and fields <= _AXIS_FIELDS:
+                continue
+            min_date = str(change.get("min_date") or "")
+            if not min_date or min_date <= old_max:
+                return True
+        return False
+
+    @staticmethod
+    def _axis_extension_is_unsafe(
+        old_columns: Sequence[Column],
+        fresh_columns: Sequence[Column],
+        old_delist: Mapping[int, str],
+        fresh_delist: Mapping[int, str],
+        last_day: str,
+    ) -> bool:
+        """已有列必须原样留在前面。新列上市日要晚于已发布最后一天，旧行宽度才不变。"""
+        if list(fresh_columns[: len(old_columns)]) != list(old_columns):
+            return True
+        if any(col.list_date <= last_day for col in fresh_columns[len(old_columns) :]):
+            return True
+        return MarketProjectionWriter._delist_changes_published_rows(
+            old_delist, fresh_delist, len(old_columns), last_day
+        )
+
+    @staticmethod
     def _read_epoch_axes(
         epoch_dir: Path, manifest: Mapping
     ) -> Tuple[List[str], List[Column], Dict[int, str]]:
-        axes = epoch_dir / "axes"
+        axes = axes_directory(epoch_dir, manifest)
         calendar = _read_lines(axes / "calendar.txt", int(manifest["n_days"]))
         columns = []
         for line in _read_lines(axes / "columns.idx", int(manifest["n_columns"])):
@@ -643,6 +685,9 @@ class MarketProjectionWriter:
         for line in _read_lines(axes / "delist.log", int(manifest["n_delist"])):
             slot, day = line.split("\t", 1)
             delist[int(slot)] = day
+        hashes = MarketProjectionWriter._prefix_hashes(calendar, columns, delist)
+        if hashes != (manifest["calendar_sha256"], manifest["columns_sha256"], manifest["delist_sha256"]):
+            raise ProjectionError("投影轴哈希与 manifest 不一致")
         return calendar, columns, delist
 
     def publish(self, *, chunk_days: int = 20) -> Dict:
@@ -682,40 +727,41 @@ class MarketProjectionWriter:
                 ) or bool(
                     projected_fields - self._snapshot_market_fields(connection)
                 )
-                if (
-                    not pending
-                    or schema_changed
-                    or any(change["axis_dirty"] for change in pending)
-                    or any(change["min_date"] <= old_max for change in pending)
+                if not pending or schema_changed or self._pending_rewrites_published_rows(
+                    pending, old_max
                 ):
                     connection.rollback()
-                    return self.rebuild(
-                        chunk_days=chunk_days,
-                        _locked=True,
+                    reason = (
+                        "没有变更记录但股票截止日已前进"
+                        if not pending
+                        else "投影字段变化"
+                        if schema_changed
+                        else "已发布日期上的行情被修正"
                     )
+                    logger.info("投影全量重建：%s", reason)
+                    return self.rebuild(chunk_days=chunk_days, _locked=True)
                 fresh_columns, fresh_delist = self._stock_axis(connection)
-                if fresh_columns[: len(columns)] != columns or (
-                    self._delist_changes_published_rows(
-                        delist, fresh_delist, len(columns), calendar[-1]
-                    )
+                last_day = calendar[-1]
+                if self._axis_extension_is_unsafe(
+                    columns, fresh_columns, delist, fresh_delist, last_day
                 ):
                     connection.rollback()
-                    return self.rebuild(
-                        chunk_days=chunk_days,
-                        _locked=True,
-                    )
-                new_dates = self._stock_dates(connection, after=calendar[-1])
-                if not new_dates:
-                    connection.rollback()
-                    return self.rebuild(
-                        chunk_days=chunk_days,
-                        _locked=True,
-                    )
+                    logger.info("投影全量重建：股票轴错位，或新股落入已发布日期")
+                    return self.rebuild(chunk_days=chunk_days, _locked=True)
+                new_dates = self._stock_dates(connection, after=last_day)
                 new_calendar = [*calendar, *new_dates]
+                logger.info(
+                    "投影追加：新股 %s 只，新交易日 %s 天",
+                    len(fresh_columns) - len(columns),
+                    len(new_dates),
+                )
                 fields = list(manifest["fields"])
                 first_meta = manifest["field_meta"][fields[0]]
                 old_layout_path = epoch_dir / str(first_meta["layout"])
-                old_layout = _parse_layout(old_layout_path.read_bytes())
+                blob = old_layout_path.read_bytes()
+                if _sha256_hex(blob) != first_meta["layout_sha256"]:
+                    raise ProjectionError("当前投影 layout 校验失败，拒绝按损坏的偏移量追加")
+                old_layout = _parse_layout(blob)
                 for field in fields:
                     path = epoch_dir / "fields" / f"{field}.f64"
                     expected = int(old_layout.n_floats) * PAYLOAD_DTYPE.itemsize
@@ -723,7 +769,6 @@ class MarketProjectionWriter:
                         raise ProjectionError(f"字段 {field} payload 短于当前 commit")
                     if path.stat().st_size > expected:
                         os.truncate(path, expected)
-                self._write_axes(epoch_dir, new_calendar, fresh_columns, fresh_delist)
                 indptr = self._write_payloads(
                     connection,
                     epoch_dir,

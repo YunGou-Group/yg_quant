@@ -15,7 +15,7 @@ import pandas as pd
 
 from DailyUpdates.factor_updates.base_factor import BaseFactor
 
-from ._alpha101_engine import IMPLEMENTED_ALPHAS, extract_alpha
+from ._alpha101_engine import IMPLEMENTED_ALPHAS, extract_alpha, extract_alpha_panel
 
 _ALPHA101_DEPENDENCIES: List[str] = [
     "open",
@@ -39,6 +39,11 @@ def _make_alpha_class(alpha_id: int) -> Type[BaseFactor]:
             self.description = f"WorldQuant Alpha#{_id:03d}"
             self.dependencies = list(_ALPHA101_DEPENDENCIES)
             super().__init__()
+
+        cache_group = "alpha101"
+
+        def calculate_panel(self, data: pd.DataFrame) -> pd.DataFrame:
+            return extract_alpha_panel(data, self.alpha_id)
 
         def calculate(
             self, data: pd.DataFrame, start_date: Optional[str] = None

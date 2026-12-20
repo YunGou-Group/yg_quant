@@ -8,7 +8,10 @@ from typing import Optional, Sequence, Tuple
 
 import numpy as np
 
+import trading_costs as rates
+
 from ..fill import FillReport
+from .costs import order_costs
 from ..holdings import TargetHoldings
 
 TICK = 0.01
@@ -18,16 +21,17 @@ LOT = 100
 class OpenFillExecutor:
     def __init__(
         self,
-        commission: float = 0.0001,
-        stamp: float = 0.0005,
+        commission: float = rates.COMMISSION,
+        stamp: float = rates.STAMP,
         lot_size: int = LOT,
         tick: float = TICK,
-        slippage: float = 0.00258,
-        min_commission: float = 5.0,
+        slippage: float = rates.SLIPPAGE,
+        min_commission: float = rates.MIN_COMMISSION,
     ):
         self.commission = max(0.0, float(commission))
         self.stamp = max(0.0, float(stamp))
         self.lot_size = max(1, int(lot_size))
+        self.symbol_index = None
         self.tick = float(tick)
         self.slippage = max(0.0, float(slippage))
         self.min_commission = max(0.0, float(min_commission))
@@ -74,7 +78,7 @@ class OpenFillExecutor:
         if value <= 0:
             return shares, float(cash), report
 
-        target_w = target.aligned(names)
+        target_w = target.aligned(names, index=self.symbol_index)
         desired = overnight.copy()
         with np.errstate(divide="ignore", invalid="ignore"):
             desired[live] = target_w[live] * value / px[live]
@@ -83,8 +87,9 @@ class OpenFillExecutor:
         limit_up = self._hit_limit(px, up_limit, side="up")
         limit_down = self._hit_limit(px, down_limit, side="down")
         sell, buy, reasons = self._book(intended, overnight, live, limit_up, limit_down)
-        sell_px = self.fill_price(px, sell=True)
-        buy_px = self.fill_price(px, sell=False)
+        reasons[~live & ((overnight > 0) | (target_w > 0))] = "halt"
+        sell_px = self.fill_price(px, sell=True, limit=down_limit)
+        buy_px = self.fill_price(px, sell=False, limit=up_limit)
 
         shares, cash, filled_sell, fee_sell = self._apply_delta(
             shares, cash, sell_px, sell, sell=True
@@ -98,6 +103,15 @@ class OpenFillExecutor:
         if buy_cost > cash + 1e-9 and buy_cost > 0:
             scale = max(0.0, cash / buy_cost)
             buy = np.floor(buy * scale / lot) * lot
+            # Minimum commissions do not scale with quantities.
+            booked = np.where(np.isfinite(buy_px), buy * buy_px, 0.0)
+            cost = booked + self.order_fee(booked, sell=False)
+            if cost.sum() > cash + 1e-9:
+                for i in np.flatnonzero(buy > 0)[::-1]:
+                    buy[i] = 0.0
+                    cost[i] = 0.0
+                    if cost.sum() <= cash + 1e-9:
+                        break
             starved = (intended > 1e-9) & live & ~limit_up & (buy <= 0) & (reasons == "")
             reasons[starved] = "cash"
         shares, cash, filled_buy, fee_buy = self._apply_delta(
@@ -111,26 +125,31 @@ class OpenFillExecutor:
         report.price = fill_px
         report.reason = reasons.tolist()
         report.traded_notional = traded
-        report.fee = float(fee_sell + fee_buy)
+        report.commissions = fee_sell[0] + fee_buy[0]
+        report.taxes = fee_sell[1] + fee_buy[1]
+        report.fee = float(report.commissions.sum() + report.taxes.sum())
         return shares, cash, report
 
-    def fill_price(self, price: np.ndarray, *, sell: bool) -> np.ndarray:
-        """成交价：买入上浮、卖出下调。盯市仍用未滑点的开盘价。"""
+    def fill_price(self, price: np.ndarray, *, sell: bool, limit=None) -> np.ndarray:
+        """连续滑点模拟均价。先按开盘价判断能否成交，再约束滑点后的成本。"""
         px = np.asarray(price, dtype=np.float64)
-        slip = float(self.slippage)
-        if slip <= 0:
+        if not self.slippage:
             return px
-        return px * (1.0 - slip) if sell else px * (1.0 + slip)
+        adjusted = px * (1.0 - self.slippage if sell else 1.0 + self.slippage)
+        if limit is not None:
+            band = np.asarray(limit, dtype=np.float64)
+            bound = np.maximum if sell else np.minimum
+            bound(adjusted, band, out=adjusted, where=np.isfinite(band) & (band > 0))
+        return adjusted
 
     def order_fee(self, abs_notional: np.ndarray, *, sell: bool) -> np.ndarray:
         """按标的计佣金；触及最低佣金时抬到门槛。卖出另加印花税。"""
-        abs_n = np.asarray(abs_notional, dtype=np.float64)
-        fee = abs_n * self.commission
-        if sell:
-            fee = fee + abs_n * self.stamp
-        if self.min_commission > 0:
-            fee = np.where(abs_n > 1e-9, np.maximum(fee, self.min_commission), 0.0)
-        return fee
+        fees, tax = self._costs(abs_notional, sell=sell)
+        return fees + tax
+
+    def _costs(self, amount, *, sell):
+        return order_costs(amount, sell=sell, commission=self.commission,
+                           stamp=self.stamp, minimum=self.min_commission)
 
     def _book(self, intended, overnight, live, limit_up, limit_down):
         n = intended.size
@@ -185,7 +204,7 @@ class OpenFillExecutor:
         if band is None:
             return out
         lim = np.asarray(band, dtype=np.float64)
-        ok = np.isfinite(lim) & np.isfinite(px)
+        ok = np.isfinite(lim) & (lim > 0) & np.isfinite(px)
         if side == "up":
             out[ok] = px[ok] + 1e-12 >= lim[ok]
         else:
@@ -200,9 +219,10 @@ class OpenFillExecutor:
         delta: np.ndarray,
         *,
         sell: bool,
-    ) -> Tuple[np.ndarray, float, np.ndarray]:
+    ) -> Tuple[np.ndarray, float, np.ndarray, Tuple[np.ndarray, np.ndarray]]:
         notional = np.where(np.isfinite(price) & np.isfinite(delta), delta * price, 0.0)
-        fee = float(np.sum(self.order_fee(np.abs(notional), sell=sell)))
+        fees = self._costs(notional, sell=sell)
+        fee = float(fees[0].sum() + fees[1].sum())
         shares = shares + delta
         cash = float(cash) - float(np.sum(notional)) - fee
-        return shares, cash, delta.copy(), fee
+        return shares, cash, delta.copy(), fees

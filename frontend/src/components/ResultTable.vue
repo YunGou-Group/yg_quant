@@ -1,6 +1,7 @@
 <script setup>
 import { computed } from "vue";
 import { fmt, nestedScalar } from "../format.js";
+import { COLUMN_HINTS } from "../factorShape.js";
 
 const props = defineProps({
   items: { type: Array, default: () => [] },
@@ -30,6 +31,9 @@ const columns = [
   { key: "ma_slow", label: "一致性", path: "long_short_term_consistency.last" },
   { key: "trend", label: "一致性均值", path: "long_short_term_consistency.mean" },
   { key: "spread", label: "分层价差", path: "quantile.spread" },
+  { key: "shape_days", label: "形态有效日", path: "factor_shape.shape_days", title: COLUMN_HINTS.shape_days },
+  { key: "mono_score", label: "秩单调性", path: "factor_shape.mono_score", title: COLUMN_HINTS.mono_score },
+  { key: "directional_long_contribution", label: "多头贡献", path: "factor_shape.directional_long_contribution", title: COLUMN_HINTS.directional_long_contribution },
   { key: "coverage", label: "覆盖率", path: "coverage_rate.mean" },
   { key: "start", label: "起" },
   { key: "end", label: "止" },
@@ -68,7 +72,7 @@ function toggleSort(key) {
 }
 
 function display(row, key) {
-  const numeric = ["icir", "ic_mean", "rank_ic_20", "rank_ic_20_ir", "ic_20", "pure_ic", "pure_icir", "exp_size", "exp_ind", "attr_ind", "attr_resid", "resid_share", "positive", "ma_slow", "trend", "spread", "coverage"];
+  const numeric = ["icir", "ic_mean", "rank_ic_20", "rank_ic_20_ir", "ic_20", "pure_ic", "pure_icir", "exp_size", "exp_ind", "attr_ind", "attr_resid", "resid_share", "positive", "ma_slow", "trend", "spread", "mono_score", "directional_long_contribution", "coverage"];
   if (numeric.includes(key)) return fmt(resultValue(row, key));
   return resultValue(row, key) ?? "";
 }
@@ -78,7 +82,7 @@ function display(row, key) {
   <table>
     <thead>
       <tr>
-        <th v-for="col in columns" :key="col.key" @click="toggleSort(col.key)">
+        <th v-for="col in columns" :key="col.key" :title="col.title || ''" @click="toggleSort(col.key)">
           {{ col.label }}
         </th>
       </tr>

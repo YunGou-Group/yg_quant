@@ -15,15 +15,17 @@ const cum = computed(() => {
   const s = props.series || {};
   const totals = pickSeries(
     s,
-    ["cum_factor", "cum_explained", "cum_attr_industry", "cum_residual"],
+    ["cum_factor", s.cum_attr_style ? "cum_attr_style" : "cum_explained", "cum_attr_industry", "cum_residual", "cum_sample_effect"],
     {
       cum_factor: "累计因子收益 λ",
       cum_explained: "累计风格+行业",
       cum_attr_industry: "累计行业归因",
-      cum_residual: "累计残差",
+      cum_residual: "累计特异贡献",
+      cum_attr_style: "累计风格贡献",
+      cum_sample_effect: "累计样本差异",
     }
   );
-  const styles = orderedStyleKeys(s, "cum_attr_").map((styleKey, index) => {
+  const styles = orderedStyleKeys(s, "cum_attr_").filter((k) => k !== "style").map((styleKey, index) => {
     const xy = asXY(s[`cum_attr_${styleKey}`]);
     if (!xy.x.length) return null;
     return {
@@ -75,7 +77,7 @@ const styleRet = computed(() => {
     : orderedStyleKeys(s, "f_");
   return styleTraces(keys, (styleKey) => {
     const ma = asXY(s[`ma_f_${styleKey}`]);
-    return ma.x.length ? ma : asXY(s[`f_${styleKey}`]);
+    return ma.y.some((v) => v != null) ? ma : asXY(s[`f_${styleKey}`]);
   });
 });
 
@@ -106,7 +108,7 @@ const styleRetCum = computed(() => {
       :layout="{ yaxis: { tickformat: '.2%', gridcolor: '#2c3a4f' } }"
     />
     <ChartPanel
-      title="因子归因（全风格）"
+      title="远期收益贡献累计（多日窗口重叠，不代表组合净值）"
       :traces="cum"
       :layout="{ yaxis: { tickformat: '.2%', gridcolor: '#2c3a4f' } }"
     />

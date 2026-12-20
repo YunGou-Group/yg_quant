@@ -32,6 +32,7 @@ SCREEN_METRICS: Tuple[str, ...] = (
     "ic_ir",
     "coverage_rate",
     "quantile",
+    "factor_shape",
     "quantile_returns_after_cost",
     "factor_style_correlation",
     "long_short_barra_exposure",
@@ -74,7 +75,7 @@ def resolve_metrics(
     if not out:
         raise SystemExit(
             "过滤后没有可跑的指标。"
-            "只跑暴露/归因时请加 --xt，例如: --xt --metrics exposure,pure_ic,attribution"
+            "暴露可用 --xt，含行业和归因请用 --xt-full --metrics exposure,pure_ic,attribution"
         )
     return out, skipped_xt
 
@@ -99,8 +100,11 @@ def main() -> None:
         "--n-workers",
         type=int,
         default=0,
-        help="日度进程数；0=按内存自动选，>0=按指定值",
+        help="日度进程数；0 按资源自动调整，正数为手动上限，受内存保护限制",
     )
+    parser.add_argument("--memory-target", type=float, default=.85, help="目标内存占用比例，默认 0.85")
+    parser.add_argument("--memory-reserve", type=float, default=.10, help="内存预留比例，至少 0.10")
+    parser.add_argument("--no-adaptive-workers", action="store_true", help="不主动扩容，保留内存保护")
     parser.add_argument("--run-id", default=None)
     parser.add_argument(
         "--metrics",
@@ -120,7 +124,7 @@ def main() -> None:
     parser.add_argument(
         "--xt-full",
         action="store_true",
-        help="完整 X_T（含申万一级）+ attribution；比 --xt 慢很多",
+        help="完整风格及申万一级行业模型，可计算 attribution",
     )
     parser.add_argument(
         "--profile",
@@ -133,6 +137,7 @@ def main() -> None:
         action="store_true",
         help="允许覆盖已存在的 run_id 目录",
     )
+    parser.add_argument("--style-weighting", choices=("market_cap", "equal"), default="market_cap")
     args = parser.parse_args()
     xt_full = bool(args.xt_full)
     xt = bool(args.xt) or xt_full or args.profile == "screen"
@@ -145,6 +150,8 @@ def main() -> None:
         xt=xt,
     )
     if xt and not xt_full:
+        if metric_names == ["attribution"]:
+            parser.error("风格归因需要 --xt-full")
         metric_names = [name for name in metric_names if name != "attribution"]
         skipped_xt = [name for name in skipped_xt if name != "attribution"]
     xt_running = _xt_in(metric_names)
@@ -188,11 +195,15 @@ def main() -> None:
         "run_id": args.run_id,
         "batch_size": args.batch_size,
         "n_workers": args.n_workers,
+        "memory_target": args.memory_target,
+        "memory_reserve": args.memory_reserve,
+        "adaptive_workers": not args.no_adaptive_workers,
         "overwrite": bool(args.overwrite),
         "metrics": metric_names,
         "xt": bool(xt_running),
         "xt_full": bool(xt_full),
         "profile": args.profile,
+        "params": {"style_weighting": args.style_weighting},
     }
     result = runner.run(request, progress=progress)
     meta = result.get("meta") or {}

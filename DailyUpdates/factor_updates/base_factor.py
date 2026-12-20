@@ -26,6 +26,9 @@ class BaseFactor(ABC):
     factor_dependencies: List[str] = []
     role: str = "alpha"
     stage: str = "production"
+    # 可选实现 calculate_panel(data) 返回日期×股票宽表，仅用于预对齐后的全量写入。
+    # 相邻且同组的因子可以复用引擎缓存。默认只需实现 calculate。
+    cache_group: Optional[str] = None
     lookback_days: int = 450
     
     def __init__(self):

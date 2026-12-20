@@ -21,9 +21,10 @@ const form = reactive({
   allocator_lookback: 252,
   max_weight: 1,
   cash: 1000000,
+  delist_mode: "zero",
   commission: 0.0001,
   stamp: 0.0005,
-  slippage: 0.00258,
+  slippage: 0.0009,
   min_commission: 5,
   mu_model: "geometric",
   risk_free_rate: 0.02,
@@ -42,6 +43,21 @@ const statusError = ref(false);
 const computing = ref(false);
 const attributing = ref(false);
 const result = ref(null);
+const runNotes = computed(() => {
+  const run = result.value;
+  if (!run) return [];
+  if (!run.schema_version) return ["旧版回测缺少每日持仓与公司行为流水，归因可能无法对账。"];
+  const notes = [];
+  if (run.result_mode === "metrics") notes.push("仅指标快照，未保存归因明细。");
+  if (run.skips?.length) notes.push(`跳过调仓 ${run.skips.length} 次`);
+  if (run.fallbacks?.length) notes.push(`模型回退 ${run.fallbacks.length} 次`);
+  for (const [name, info] of Object.entries(run.source?.factors || {})) {
+    if (info.freshness === "stale") notes.push(`${name} 仅处理至 ${info.processed_through}`);
+    if (info.freshness === "unknown") notes.push(`${name} 缺少处理进度记录`);
+    if (info.empty_dates?.length) notes.push(`${name} 有 ${info.empty_dates.length} 天无有效值`);
+  }
+  return notes;
+});
 const attribution = ref(null);
 const attrStatus = ref("");
 const attrError = ref(false);
@@ -184,6 +200,13 @@ const attrKpis = computed(() => {
   ];
 });
 
+const coverageSummary = computed(() => {
+  const rows = attribution.value?.factors?.coverage || [];
+  if (!rows.length) return "";
+  const mean = (key) => pct(rows.reduce((sum, row) => sum + row[key], 0) / rows.length);
+  const missing = rows.filter((row) => row.benchmark_missing).length;
+  return `持仓平均覆盖率 ${mean("portfolio_coverage")}，基准平均覆盖率 ${mean("benchmark_coverage")}，期初基准缺失 ${missing} 期`;
+});
 const factorGroups = computed(() => attribution.value?.factors?.groups || []);
 const styleFactorRows = computed(() =>
   (attribution.value?.factors?.rows || []).filter((row) => row.group === "风格偏好")
@@ -265,10 +288,11 @@ function applyDefaults(data) {
   form.allocator = d.allocator || "equal";
   form.allocator_lookback = d.allocator_lookback ?? 252;
   form.max_weight = d.max_weight ?? 1;
+  form.delist_mode = d.delist_mode ?? "zero";
   form.cash = d.cash ?? 1000000;
   form.commission = d.commission ?? 0.0001;
   form.stamp = d.stamp ?? 0.0005;
-  form.slippage = d.slippage ?? 0.00258;
+  form.slippage = d.slippage ?? 0.0009;
   form.min_commission = d.min_commission ?? 5;
   form.mu_model = d.mu_model || "geometric";
   form.risk_free_rate = d.risk_free_rate ?? 0.02;
@@ -333,6 +357,7 @@ function body() {
     allocator_lookback: Number(form.allocator_lookback) || 252,
     max_weight: Number(form.max_weight),
     cash: Number(form.cash),
+    delist_mode: form.delist_mode,
     commission: Number(form.commission),
     stamp: Number(form.stamp),
     slippage: Number(form.slippage),
@@ -597,7 +622,7 @@ onMounted(async () => {
         <button class="primary" :disabled="computing || attributing" @click="run">
           {{ computing ? "回测中…" : "开始回测" }}
         </button>
-        <button :disabled="computing || attributing || !result?.id" @click="runAttribution">
+        <button :disabled="computing || attributing || !result?.id || result?.result_mode === 'metrics'" @click="runAttribution">
           {{ attributing ? "归因中…" : "业绩归因" }}
         </button>
       </div>
@@ -686,6 +711,13 @@ onMounted(async () => {
           <input v-model.number="form.cash" type="number" min="0" step="10000" />
         </label>
         <label class="field">
+          退市处理
+          <select v-model="form.delist_mode">
+            <option value="zero">剩余价值归零</option>
+            <option value="last_price">按最后有效开盘价变现</option>
+          </select>
+        </label>
+        <label class="field">
           佣金
           <input v-model.number="form.commission" type="number" min="0" step="0.0001" />
         </label>
@@ -723,6 +755,7 @@ onMounted(async () => {
     </details>
 
     <p class="status" :class="{ error: statusError }">{{ status }}</p>
+    <p v-if="runNotes.length" class="status">{{ runNotes.join(" · ") }}</p>
 
     <div v-if="kpis.length" class="kpis">
       <div v-for="item in kpis" :key="item.label" class="card">
@@ -778,7 +811,8 @@ onMounted(async () => {
         />
         <div v-if="factorGroups.length" class="tree-panel sources-panel">
           <h3>收益来源</h3>
-          <p class="hint">风格 / 行业 / 市场联动 / 特异。</p>
+          <p class="hint">逐日贡献加总，未覆盖收益与账本差异单列。</p>
+          <p v-if="coverageSummary" class="hint">{{ coverageSummary }}</p>
           <div class="source-list">
             <div v-for="item in factorGroups" :key="item.group" class="source">
               <div class="source-head">

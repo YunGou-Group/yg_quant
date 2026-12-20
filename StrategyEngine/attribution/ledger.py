@@ -24,7 +24,7 @@ def normalize_day(value) -> str:
 
 
 def load_trades(path) -> pd.DataFrame:
-    frame = pd.read_csv(path)
+    frame = pd.read_parquet(path) if str(path).endswith(".parquet") else pd.read_csv(path)
     if frame.empty:
         return pd.DataFrame(
             columns=["date", "symbol", "side", "filled", "price", "fee"]
@@ -41,11 +41,15 @@ def load_trades(path) -> pd.DataFrame:
             else 0.0,
         }
     )
+    for name in ("commission", "tax"):
+        if name in frame:
+            out[name] = pd.to_numeric(frame[name], errors="coerce").fillna(0.0)
     return out[out["date"] != ""].copy()
 
 
 def load_equity(path) -> pd.DataFrame:
-    frame = pd.read_csv(path, index_col=0)
+    frame = (pd.read_parquet(path).set_index("date") if str(path).endswith(".parquet")
+             else pd.read_csv(path, index_col=0))
     if frame.empty:
         return pd.DataFrame(columns=["date", "nav", "cash"])
     dates = [normalize_day(idx) for idx in frame.index]
@@ -66,6 +70,77 @@ def signed_fill(side: str, filled: float) -> float:
     if key in {"buy", "b", "long", ""}:
         return abs(qty) if qty >= 0 else qty
     return qty
+
+
+def snapshot_book(equity, holdings, events, initial_cash):
+    """Reconcile cash and positions against immutable events before attribution."""
+    if equity.date.duplicated().any() or not equity.date.is_monotonic_increasing:
+        raise ValueError("净值日期重复或顺序错误")
+    positions = {d: {} for d in equity.date}
+    close = {d: {} for d in equity.date}
+    if len(holdings):
+        qty = holdings.shares.to_numpy(dtype=float)
+        price = holdings.price.to_numpy(dtype=float)
+        ok = (np.isfinite(qty) & (qty > 0) & np.isfinite(price)
+              & np.isclose(holdings.market_value, qty * price, rtol=1e-10, atol=1e-5))
+        if not ok.all():
+            row = holdings.iloc[np.flatnonzero(~ok)[0]]
+            raise ValueError(f"持仓快照异常 {row.date} {row.symbol}")
+    for row in holdings.itertuples(index=False):
+        if row.date not in positions or row.symbol in positions[row.date]:
+            raise ValueError(f"持仓快照异常 {row.date} {row.symbol}")
+        positions[row.date][row.symbol] = row.shares
+        close[row.date][row.symbol] = row.price
+    by_day = {}
+    if len(events):
+        fills = events.loc[events.event.isin(["buy", "sell", "delist"])]
+        ok = np.isclose(fills.cash_delta, -fills.shares_delta * fills.price - fills.fee,
+                        rtol=1e-10, atol=1e-5)
+        if not ok.all():
+            row = fills.iloc[np.flatnonzero(~ok)[0]]
+            raise ValueError(f"成交金额与费用不一致 {row.date} {row.symbol}")
+    for row in events.itertuples(index=False):
+        if row.date not in positions or row.event not in {"buy", "sell", "delist", "dividend", "stock_dividend", "etf_split"}:
+            raise ValueError(f"未知账本事件 {row.date} {row.event}")
+        by_day.setdefault(row.date, []).append(row)
+        recorded = close[row.date].get(row.symbol)
+        if recorded is not None and recorded != row.close and not np.isclose(recorded, row.close):
+            raise ValueError(f"收盘估值不一致 {row.date} {row.symbol}")
+        if np.isfinite(row.close):
+            close[row.date][row.symbol] = row.close
+
+    held, income = {}, {}
+    cash = initial_cash
+    for day in equity.itertuples(index=False):
+        for row in by_day.get(day.date, ()):
+            sym = row.symbol
+            cash += row.cash_delta
+            held[sym] = held.get(sym, 0.) + row.shares_delta
+            if abs(held[sym]) < _QTY_EPS:
+                held.pop(sym)
+            if row.event in {"dividend", "stock_dividend", "etf_split", "delist"}:
+                key = (day.date, sym)
+                income[key] = income.get(key, 0.) + row.cash_delta + row.shares_delta * row.close
+        qty = positions[day.date]
+        wealth = cash + sum(q * close[day.date][sym] for sym, q in qty.items())
+        if (held.keys() != qty.keys()
+                or any(abs(held[s] - q) > 1e-6 for s, q in qty.items())
+                or not np.allclose([cash, wealth], [day.cash, day.nav], rtol=1e-10, atol=1e-5)):
+            raise ValueError(f"组合账本与净值不一致 {day.date}")
+    return positions, close, income
+
+
+def reconcile_pnl(equity, pnl, initial_cash, total_fees):
+    """Validate net trade + overnight P&L independently for every session."""
+    daily = {row["period"]: row for row in pnl["by_period"]}
+    before = initial_cash
+    for row in equity.itertuples(index=False):
+        net = daily.get(row.date, {}).get("total_mtm", 0.)
+        if not np.isclose(net, row.nav - before, rtol=1e-9, atol=1e-5):
+            raise ValueError(f"归因损益与净值变化不一致 {row.date}")
+        before = row.nav
+    if not np.isclose(pnl["totals"]["fees"], total_fees, rtol=1e-9, atol=1e-5):
+        raise ValueError("归因费用与账本不一致")
 
 
 def positions_by_date(
@@ -132,8 +207,8 @@ def trade_rows(
                 "quantity": abs(filled),
                 "execution_price": float(exec_px),
                 "mark_price": float(mark if mark is not None and np.isfinite(mark) else exec_px),
-                "commission": float(getattr(rec, "fee", 0.0) or 0.0),
-                "tax": 0.0,
+                "commission": float(getattr(rec, "commission", getattr(rec, "fee", 0.0)) or 0.0),
+                "tax": float(getattr(rec, "tax", 0.0) or 0.0),
             }
         )
     return rows
@@ -143,6 +218,8 @@ def holding_rows(
     dates: Sequence[str],
     start_positions: Mapping[str, Mapping[str, float]],
     close: Mapping[str, Mapping[str, float]],
+    income=None,
+    exit_fees=None,
 ) -> List[dict]:
     rows: List[dict] = []
     prev_day = None
@@ -154,6 +231,9 @@ def holding_rows(
                 continue
             start_px = _price(close, start_px_day, symbol) if start_px_day else None
             end_px = _price(close, day, symbol)
+            fee = (exit_fees or {}).get((day, symbol), 0.)
+            if end_px is not None:
+                end_px += ((income or {}).get((day, symbol), 0.) + fee) / qty
             if start_px is None or end_px is None:
                 continue
             rows.append(
@@ -164,6 +244,7 @@ def holding_rows(
                     "start_quantity": float(qty),
                     "start_price": float(start_px),
                     "end_price": float(end_px),
+                    "fees": fee,
                 }
             )
         prev_day = day
@@ -260,6 +341,8 @@ def industry_sides(
     industry_name: Mapping[str, Mapping[str, str]],
     *,
     benchmark_weights: Optional[Mapping[str, Mapping[str, float]]] = None,
+    benchmark_returns: Optional[pd.DataFrame] = None,
+    income=None,
 ) -> Dict[str, List[dict]]:
     portfolio: List[dict] = []
     benchmark: List[dict] = []
@@ -270,24 +353,27 @@ def industry_sides(
             prev_day = day
             prev_cash = cash_by_date.get(day)
             continue
-        labels = industry_name.get(prev_day) or industry_name.get(day) or {}
+        labels = industry_name.get(prev_day) or {}
         qty = start_positions.get(day) or {}
         cash_v = float(prev_cash or 0.0)
         port_w = _rescale_to_mv(qty, close, prev_day, cash_v)
         port_r = {
-            symbol: _stock_return(close, prev_day, day, symbol) for symbol in list(port_w)
+            symbol: _stock_return(close, prev_day, day, symbol,
+                                  (income or {}).get((day, symbol), 0.) / qty[symbol])
+            for symbol in port_w
         }
         port_r = {key: val for key, val in port_r.items() if val is not None}
         port_w = {key: port_w[key] for key in port_r}
         cash_w = max(0.0, 1.0 - sum(port_w.values()))
         portfolio.extend(_bucket_rows(day, port_w, port_r, labels, cash_w))
-        if benchmark_weights:
-            bw = dict(benchmark_weights.get(prev_day) or benchmark_weights.get(day) or {})
-            br = {
-                sym: _stock_return(close, prev_day, day, sym)
-                for sym in bw
-            }
-            br = {k: v for k, v in br.items() if v is not None}
+        if benchmark_weights and benchmark_weights.get(prev_day):
+            bw = benchmark_weights[prev_day]
+            if benchmark_returns is not None:
+                row = benchmark_returns.loc[day]
+                br = {sym: float(v) for sym, v in row.items() if sym in bw and np.isfinite(v)}
+            else:
+                br = {sym: _stock_return(close, prev_day, day, sym) for sym in bw}
+                br = {k: v for k, v in br.items() if v is not None}
             bench_stock_w = {k: float(bw[k]) for k in br if float(bw.get(k, 0) or 0) > 0}
             bench_cash = max(0.0, 1.0 - sum(bench_stock_w.values()))
             benchmark.extend(_bucket_rows(day, bench_stock_w, br, labels, bench_cash))
@@ -321,12 +407,13 @@ def _stock_return(
     start_day: str,
     end_day: str,
     symbol: str,
+    payout: float = 0.,
 ) -> Optional[float]:
     a = _price(close, start_day, symbol)
     b = _price(close, end_day, symbol)
     if a is None or b is None or a <= 0:
         return None
-    return float(b) / float(a) - 1.0
+    return (float(b) + payout) / float(a) - 1.0
 
 
 def _bucket_rows(

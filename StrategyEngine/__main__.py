@@ -18,17 +18,14 @@ relaunch_as_module("StrategyEngine")
 import argparse
 from datetime import datetime
 
-from DataStore import HS300_SYMBOL, MarketPanelLoader
-from yg_quant_repo import strategy_runs_dir
 
-from .backtest import Engine, summarize, trades_frame, write_run_snapshot
 from .allocators import REGISTRY
 
 from Universes.catalog import names as universe_names
 
 from .catalog import add_cli_arguments, by_name
 from .live import default_order_path, plan_live
-from .run import _bind_benchmark, apply_cost_defaults, build, _run_params
+from .run import DEFAULT_COSTS, _bind_benchmark, apply_cost_defaults, build, _run_params, run_backtest
 
 
 def main() -> None:
@@ -129,7 +126,7 @@ def main() -> None:
         "--slippage",
         type=float,
         default=None,
-        help="成交价滑点（买入上浮、卖出下调），默认 0.00258",
+        help=f"成交价滑点（买入上浮、卖出下调），默认 {DEFAULT_COSTS['slippage']}",
     )
     parser.add_argument(
         "--min-commission",
@@ -138,7 +135,9 @@ def main() -> None:
         dest="min_commission",
         help="单笔最低佣金（元），默认 5",
     )
-    parser.add_argument("--out", default=None, help="回测净值 CSV / 归因 JSON 路径")
+    parser.add_argument("--delist-mode", default="zero", choices=["zero", "last_price"])
+    parser.add_argument("--result-mode", default="standard", choices=["metrics", "standard", "full"])
+    parser.add_argument("--out", default=None, help="回测净值 Parquet / CSV 或归因 JSON 路径")
     parser.add_argument(
         "--benchmark",
         default=None,
@@ -146,9 +145,6 @@ def main() -> None:
     )
     parser.add_argument("--no-benchmark", action="store_true", help="关闭基准对照")
     args = parser.parse_args()
-    apply_cost_defaults(args)
-    if not args.no_benchmark:
-        args.benchmark = _bind_benchmark(args.universe, args.benchmark)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(message)s",
@@ -159,51 +155,20 @@ def main() -> None:
     if args.mode == "attribute":
         _run_attribute(args)
         return
-    store, strategy, tag = build(args)
     if args.mode == "live":
+        apply_cost_defaults(args)
+        if not args.no_benchmark:
+            args.benchmark = _bind_benchmark(args.universe, args.benchmark)
+        store, strategy, tag = build(args)
         _run_live(args, store, strategy, tag)
         return
-    print(f"开始回测 strategy={args.strategy} {args.start} ~ {args.end or '最新'}", flush=True)
-    print("面板已加载，开始逐日撮合", flush=True)
-    result = Engine(
-        store,
-        initial_cash=args.cash,
-        commission=args.commission,
-        stamp=args.stamp,
-        slippage=args.slippage,
-        min_commission=args.min_commission,
-    ).run(strategy)
-    equity = result.equity()
-    out = Path(args.out) if args.out else (
-        strategy_runs_dir("backtest") / f"{tag}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
-    )
-    out.parent.mkdir(parents=True, exist_ok=True)
-    equity.to_csv(out, encoding="utf-8")
-    trades = trades_frame(result)
-    trades_path = out.with_name(f"{out.stem}_trades.csv")
-    trades.to_csv(trades_path, index=False, encoding="utf-8")
-    bench = None
-    symbol = "" if args.no_benchmark else str(args.benchmark or "").strip()
-    if symbol and symbol.lower() not in {"none", "off"}:
-        try:
-            bench = MarketPanelLoader().load_index_close(symbol)
-        except Exception:
-            logging.getLogger("StrategyEngine").warning("基准 %s 加载失败，跳过超额", symbol)
-            bench = None
-    stats = summarize(result, benchmark=bench, risk_free_rate=args.risk_free_rate)
-    snap_path = out.with_suffix(".json")
-    write_run_snapshot(
-        snap_path,
-        {
-            "created_at": datetime.now().astimezone().isoformat(),
-            "tag": tag,
-            "strategy": args.strategy,
-            "allocator": args.allocator,
-            "files": {"equity": str(out), "trades": str(trades_path)},
-            "params": _run_params(args),
-            "metrics": stats,
-        },
-    )
+    try:
+        snapshot = run_backtest(vars(args), result_mode=args.result_mode, echo=print)
+    except ValueError as exc:
+        parser.error(str(exc))
+    stats, files = snapshot.metrics, snapshot["files"]
+    out, snap_path = files["equity"], files["snapshot"]
+    trades_path = files.get("trades", "未保存")
     parts = [
         f"净值 {out}",
         f"成交 {trades_path}",

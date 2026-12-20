@@ -87,6 +87,19 @@ class BatchResultWriter:
             frame.to_parquet(path)
 
 
+def read_daily_column(path: Path, factor: str) -> pd.DataFrame:
+    """Read legacy factor columns and shared market series with the same API."""
+    meta_path = path.parent.parent / "meta" / "run.json"
+    if meta_path.is_file():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if path.stem in meta.get("shared_daily_keys", ()):
+            summary = path.parent.parent / "summary" / "summary.parquet"
+            if factor not in pd.read_parquet(summary, columns=["factor_name"]).factor_name.values:
+                raise KeyError(factor)
+            return pd.read_parquet(path, columns=["__market__"]).rename(columns={"__market__": factor})
+    return pd.read_parquet(path, columns=[factor])
+
+
 def read_table(path: Path) -> pd.DataFrame:
     parquet = path if path.suffix == ".parquet" else path.with_suffix(".parquet")
     if parquet.is_file():

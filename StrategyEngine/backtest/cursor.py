@@ -90,26 +90,38 @@ class GrowingArray:
 
 
 class _FieldMap:
-    def __init__(self, bufs: Mapping[str, np.ndarray], visible_of):
-        self._views = {str(k): GrowingArray(v, visible_of) for k, v in bufs.items()}
+    """Allocate sealed buffers only for fields actually read by the strategy."""
+
+    def __init__(self, source, buffers, visible_of):
+        self._source = source
+        self._buffers = buffers
+        self._views = {}
+        self._visible = visible_of
 
     def __getitem__(self, key: str) -> GrowingArray:
-        return self._views[str(key)]
+        if key not in self._views:
+            src = self._source[key]
+            buf = np.full(src.shape, np.nan, dtype=src.dtype)
+            n = self._visible()
+            buf[:n] = src[:n]
+            self._buffers[key] = buf
+            self._views[key] = GrowingArray(buf, self._visible)
+        return self._views[key]
 
     def get(self, key: str, default=None):
-        return self._views.get(str(key), default)
+        return self[key] if key in self else default
 
     def __contains__(self, key: object) -> bool:
-        return str(key) in self._views
+        return key in self._source
 
     def keys(self):
-        return self._views.keys()
+        return self._source.keys()
 
     def items(self):
-        return self._views.items()
+        return ((key, self[key]) for key in self)
 
     def __iter__(self):
-        return iter(self._views)
+        return iter(self._source)
 
 
 class SealedDates:
@@ -147,18 +159,12 @@ class VisiblePanel:
         self.symbols = list(source.symbols)
         self.active_index = int(source.active_index)
         self.active_start = source.active_start
-        self._market_buf: Dict[str, np.ndarray] = {
-            name: np.full(arr.shape, np.nan, dtype=np.float64)
-            for name, arr in source.market.items()
-        }
-        self._factor_buf: Dict[str, np.ndarray] = {
-            name: np.full(arr.shape, np.nan, dtype=np.float64)
-            for name, arr in source.factors.items()
-        }
+        self._market_buf: Dict[str, np.ndarray] = {}
+        self._factor_buf: Dict[str, np.ndarray] = {}
         self._mask_buf = np.zeros((n_dates, len(self.symbols)), dtype=bool)
         self.dates = SealedDates(source.dates, self.visible_count)
-        self.market = _FieldMap(self._market_buf, self.visible_count)
-        self.factors = _FieldMap(self._factor_buf, self.visible_count)
+        self.market = _FieldMap(source.market, self._market_buf, self.visible_count)
+        self.factors = _FieldMap(source.factors, self._factor_buf, self.visible_count)
         self.mask = GrowingArray(self._mask_buf, self.visible_count)
         del n_dates
 
@@ -178,18 +184,18 @@ class VisiblePanel:
         if visible == self._visible:
             return
         lo = self._visible
-        for name, src in self._src.market.items():
-            self._market_buf[name][lo:visible] = src[lo:visible]
-        for name, src in self._src.factors.items():
-            self._factor_buf[name][lo:visible] = src[lo:visible]
+        for name, buf in self._market_buf.items():
+            buf[lo:visible] = self._src.market[name][lo:visible]
+        for name, buf in self._factor_buf.items():
+            buf[lo:visible] = self._src.factors[name][lo:visible]
         self._mask_buf[lo:visible] = self._src.mask[lo:visible]
         self._visible = visible
 
     def panel_for(self, field: str) -> GrowingArray:
         key = str(field)
-        if key in self._market_buf:
+        if key in self.market:
             return self.market[key]
-        if key in self._factor_buf:
+        if key in self.factors:
             return self.factors[key]
         raise KeyError(self._src._missing_message(key))
 
@@ -205,7 +211,7 @@ class VisiblePanel:
         panel = self.factors.get(key)
         if panel is None:
             raise KeyError(self._src._missing_message(key, kind="因子"))
-        return np.array(panel[t], copy=True)
+        return np.array(panel[t], dtype=np.float64, copy=True)
 
     def day_context(
         self,

@@ -7,6 +7,7 @@ import {
   flattenEvalResult,
 } from "./charts/seriesUtils.js";
 import { icirValue, fmt } from "../format.js";
+import { presentShape } from "../factorShape.js";
 
 const props = defineProps({
   data: { type: Object, default: null },
@@ -25,12 +26,13 @@ const series = computed(() => flattenEvalResult(props.data));
 function exposureStyleItems(scalars) {
   if (!scalars) return [];
   return BARRA_STYLE_KEYS.map((key) => {
-    const value = scalars[`ma_abs_${key}`] ?? scalars[`mean_abs_${key}`];
+    const comparable = `mean_abs_std_${key}` in scalars;
+    const value = comparable ? scalars[`mean_abs_std_${key}`] : scalars[`ma_abs_${key}`] ?? scalars[`mean_abs_${key}`];
     const label = BARRA_STYLE_LABELS[key] || key;
     return {
-      label: `|maβ| ${label}`,
+      label: comparable ? `标准化 |β| ${label}` : `|maβ| ${label}`,
       value,
-      title: fieldHint("exposure", `ma_abs_${key}`),
+      title: fieldHint("exposure", comparable ? `mean_abs_std_${key}` : `ma_abs_${key}`),
     };
   });
 }
@@ -56,6 +58,9 @@ const kpis = computed(() => {
   const icir = metrics.icir || {};
   const trend = metrics.long_short_term_consistency || {};
   const quantile = metrics.quantile || {};
+  const shape = metrics.factor_shape?.scalars || {};
+  const monoView = presentShape("mono", shape.mono_score);
+  const asymView = presentShape("asym", shape.directional_long_contribution);
   const coverage = metrics.coverage_rate || {};
   const exp = metrics.exposure?.scalars || {};
   const attr = metrics.attribution?.scalars || {};
@@ -91,6 +96,37 @@ const kpis = computed(() => {
         { label: "单调性", value: quantile.scalars?.monotonicity, title: fieldHint("quantile", "monotonicity") },
       ],
     },
+    {
+      title: "分层形态",
+      items: [
+        {
+          label: "形态有效日",
+          value: shape.shape_days,
+          title: fieldHint("factor_shape", "shape_days"),
+        },
+        {
+          label: "高分组贡献",
+          value: shape.long_contribution,
+          title: fieldHint("factor_shape", "long_contribution"),
+        },
+        {
+          label: "秩单调性",
+          value: shape.mono_score,
+          title: fieldHint("factor_shape", "mono_score"),
+          verdict: monoView?.verdict,
+          tone: monoView?.tone,
+          rule: monoView?.rule,
+        },
+        {
+          label: "多头贡献",
+          value: shape.directional_long_contribution,
+          title: fieldHint("factor_shape", "directional_long_contribution"),
+          verdict: asymView?.verdict,
+          tone: asymView?.tone,
+          rule: asymView?.rule,
+        },
+      ],
+    },
     { title: "市场", items: marketKpis },
     {
       title: "风格暴露",
@@ -105,11 +141,25 @@ const kpis = computed(() => {
     {
       title: "风格归因",
       items: [
+        ...[
+          ["因子收益", "factor_return"], ["风格贡献", "attr_style"],
+          ["行业贡献", "attr_industry"], ["特异贡献", "residual"], ["样本差异", "sample_effect"],
+        ].map(([label, key]) => ({
+          label: `日均${label} (BP)`,
+          value: attr[`mean_${key}`] == null ? null : (attr[`mean_${key}`] * 10000).toFixed(2),
+          title: "每个有效评估日的远期贡献均值，持有期大于一天时窗口重叠",
+        })),
+        { label: "有效归因日", value: attr.n_days },
+        { label: "平均覆盖率", value: attr.mean_attr_coverage == null ? null : (attr.mean_attr_coverage * 100).toFixed(2) + "%" },
+        { label: "日均覆盖股票数", value: attr.mean_attr_count },
         { label: "累计因子收益", value: attr.cum_factor, title: fieldHint("attribution", "cum_factor") },
-        { label: "累计风格归因", value: attr.cum_explained, title: fieldHint("attribution", "cum_explained") },
-        { label: "累计行业归因", value: attr.cum_attr_industry, title: fieldHint("attribution", "cum_attr_industry") },
-        { label: "累计残差", value: attr.cum_residual, title: fieldHint("attribution", "cum_residual") },
-        { label: "残差占比", value: attr.residual_share, title: fieldHint("attribution", "residual_share") },
+        { label: "累计模型解释收益", value: attr.cum_explained, title: fieldHint("attribution", "cum_explained") },
+        { label: "累计风格贡献", value: attr.cum_attr_style, title: fieldHint("attribution", "cum_attr_style") },
+        { label: "累计行业贡献", value: attr.cum_attr_industry, title: fieldHint("attribution", "cum_attr_industry") },
+        { label: "累计特异贡献", value: attr.cum_residual, title: fieldHint("attribution", "cum_residual") },
+        { label: "累计样本差异", value: attr.cum_sample_effect, title: fieldHint("attribution", "cum_sample_effect") },
+        { label: "特异贡献波动", value: attr.residual_std },
+        { label: "特异贡献相关性", value: attr.residual_corr },
         ...attributionStyleItems(attr),
       ],
     },
@@ -144,7 +194,9 @@ const kpis = computed(() => {
         <div class="kpis">
           <div v-for="item in group.items" :key="item.label" class="kpi" :title="item.title">
             <div class="n">{{ fmt(item.value) }}</div>
+            <div v-if="item.verdict" class="verdict" :class="item.tone">{{ item.verdict }}</div>
             <div class="l">{{ item.label }}</div>
+            <div v-if="item.rule" class="rule">{{ item.rule }}</div>
           </div>
         </div>
       </section>
@@ -198,5 +250,23 @@ const kpis = computed(() => {
 .kpi .l {
   color: var(--muted);
   font-size: 12px;
+}
+
+.verdict {
+  margin-top: 2px;
+  font-size: 12px;
+}
+
+.verdict.good { color: #3dd68c; }
+.verdict.warn { color: #e6b35a; }
+.verdict.bad { color: #ff8b80; }
+
+.rule {
+  max-width: 240px;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: normal;
 }
 </style>

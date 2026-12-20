@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""策略合同：只返回目标权重。实现放 Strategies/，继承本类并实现 score。
+"""策略合同：返回目标权重或显式 hold / flat / rebalance。实现放 Strategies/，继承本类并实现 score。
 
 CLI 发现另看 name / from_cli / panel_kwargs / run_tag / cli_fields。
 """
@@ -14,10 +14,10 @@ from typing import Any, Dict, List, Optional
 from .context import DayContext
 from .holdings import TargetHoldings
 
-# 最长产物是 ``{tag}_YYYYMMDD_HHMMSS_attribution.json``。
+# 最长产物是 ``{tag}_YYYYMMDD_HHMMSS_ffffff_attribution.json``。
 # Excel 打不开路径长于 218 的工作簿，报「文件格式或扩展名无效」。
 _EXCEL_PATH_MAX = 218
-_RUN_SUFFIX = "_YYYYMMDD_HHMMSS_attribution.json"
+_RUN_SUFFIX = "_YYYYMMDD_HHMMSS_ffffff_attribution.json"
 
 
 def run_tag_max() -> int:
@@ -90,8 +90,7 @@ class Strategy(ABC):
     def score(self, ctx: DayContext) -> Optional[TargetHoldings]:
         """当天唯一入口：asof 收盘可见信息 → 目标权重（T+1 开盘成交）。
 
-        None 与全 0 都是空仓。标的列表和目标权重与上次相同、且已经持有这组股票时，
-        引擎不再按次日开盘配平，价格涨跌只改变市值、不改股数。
-        想换仓就给出不同的股票或权重。
+        hold 保持股数，flat 清仓，rebalance 按目标重新配平。
+        兼容旧策略的 None 和全零空仓。普通目标在权重与标的均未变化且已持有时保持股数。
         """
         ...

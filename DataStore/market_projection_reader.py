@@ -20,6 +20,7 @@ from DailyUpdates.storage.market_projection import (
     PAYLOAD_DTYPE,
     ProjectionError,
     ProjectionPointer,
+    axes_directory,
     load_manifest,
     load_pointer,
 )
@@ -66,7 +67,7 @@ class MarketProjectionReader:
         except ProjectionError as exc:
             raise ProjectionNotFoundError(str(exc)) from exc
         self.epoch_dir = self.root / "epochs" / self.pointer.epoch
-        axes = self.epoch_dir / "axes"
+        axes = axes_directory(self.epoch_dir, self.manifest)
         n_days = int(self.manifest["n_days"])
         n_columns = int(self.manifest["n_columns"])
         n_delist = int(self.manifest["n_delist"])
@@ -353,17 +354,19 @@ class MarketProjectionReader:
         if not panels:
             return pd.DataFrame(columns=["ts_code", "trade_date", *fields])
         sample = next(iter(panels.values()))
-        dates = sample.index.to_numpy(dtype=str)
-        names = sample.columns.to_numpy(dtype=str)
-        frame = pd.DataFrame(
-            {
-                "ts_code": np.tile(names, len(dates)),
-                "trade_date": np.repeat(dates, len(names)),
-            }
-        )
+        # 先定位有数据的格子，再按目标顺序展开。字符串只在轴上构造一次。
+        dates = sample.index.to_numpy(dtype=object)
+        names = sample.columns.to_numpy(dtype=object)
+        valid = np.zeros(sample.shape, dtype=bool)
+        for field in fields:
+            valid |= ~np.isnan(panels[field].to_numpy(dtype=np.float64, copy=False))
+        if ordered:
+            order = np.argsort(names)
+            col, row = np.nonzero(valid.T[order])
+            col = order[col]
+        else:
+            row, col = np.nonzero(valid)
+        columns = {"ts_code": names[col], "trade_date": dates[row]}
         for field, panel in panels.items():
-            frame[field] = panel.to_numpy(dtype=np.float64, copy=False).reshape(-1)
-        frame = frame.dropna(subset=list(fields), how="all")
-        if ordered and not frame.empty:
-            frame = frame.sort_values(["ts_code", "trade_date"])
-        return frame.reset_index(drop=True)
+            columns[field] = panel.to_numpy(dtype=np.float64, copy=False)[row, col]
+        return pd.DataFrame(columns, copy=False)

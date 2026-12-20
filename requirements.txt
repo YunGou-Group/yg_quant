@@ -13,3 +13,5 @@ cvxpy>=1.1.19
 lightgbm>=4.0.0,<5
 scikit-learn>=1.3.0,<2
 pytest>=7.0.0
+psutil>=5.9
+threadpoolctl>=2.2

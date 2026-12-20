@@ -68,16 +68,18 @@ def summarize(
         out["calmar"] = float(out["annualized"] / abs(dd_val))
     turn = np.asarray(result.turnover, dtype=np.float64)
     out["turnover_mean"] = float(np.mean(turn)) if turn.size else 0.0
-    fee_total = 0.0
-    has_fee = False
-    for item in list(result.fills) + list(getattr(result, "forced_fills", ())):
-        if item is None:
-            continue
-        fee = getattr(item, "fee", None)
-        if fee is None:
-            continue
+    fees = getattr(result, "trade_fees", None)
+    has_fee = fees is not None
+    fee_total = fees or 0.
+    if fees is None:
+        for item in list(result.fills) + list(getattr(result, "forced_fills", ())):
+            fee = getattr(item, "fee", None)
+            if fee is not None:
+                has_fee = True
+                fee_total += float(fee)
+    if getattr(result, "delist_fees", 0.):
+        fee_total += result.delist_fees
         has_fee = True
-        fee_total += float(fee)
     if has_fee:
         out["fee_total"] = fee_total
         if n >= 2 and nav[0] > 0:
@@ -109,14 +111,15 @@ def write_run_snapshot(path: _PathLike, payload: Dict[str, Any]) -> Path:
 
 
 def trades_frame(result: EngineResult) -> pd.DataFrame:
-    rows = []
-    for item in list(result.fills) + list(getattr(result, "forced_fills", ())):
-        if item is None:
-            continue
-        rows.extend(item.to_rows())
+    rows = getattr(result, "trade_rows", None)
+    if rows is None:
+        rows = []
+        for item in list(result.fills) + list(getattr(result, "forced_fills", ())):
+            if item is not None:
+                rows.extend(item.to_rows())
     if not rows:
         return pd.DataFrame(
-            columns=["date", "symbol", "side", "intended", "filled", "price", "reason", "fee"]
+            columns=["date", "symbol", "side", "intended", "filled", "price", "reason", "fee", "commission", "tax"]
         )
     frame = pd.DataFrame(rows)
     return frame.sort_values(["date", "symbol"], kind="mergesort").reset_index(drop=True)

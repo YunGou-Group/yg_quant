@@ -21,7 +21,28 @@ class TargetHoldings:
     execute_on: Optional[str]
     weights: Dict[str, float] = field(default_factory=dict)
 
+    action: str = "target"
+    reason: str = ""
+
+    @classmethod
+    def hold(cls, ctx, reason="", *, weights=None):
+        return cls(ctx.asof, ctx.execute_on, weights or {}, action="hold", reason=reason)
+
+    @classmethod
+    def flat(cls, ctx, reason=""):
+        return cls(ctx.asof, ctx.execute_on, {}, action="flat", reason=reason)
+
+    @classmethod
+    def rebalance(cls, ctx, weights):
+        if not isinstance(weights, dict):
+            weights = cls.from_array(ctx.asof, ctx.execute_on, ctx.symbols, weights).weights
+        return cls(ctx.asof, ctx.execute_on, weights, action="rebalance")
+
     def __post_init__(self) -> None:
+        if self.action not in {"target", "hold", "flat", "rebalance"}:
+            raise ValueError(f"未知持仓操作 {self.action}")
+        if self.action == "flat" and self.weights:
+            raise ValueError("flat 不能包含目标持仓")
         cleaned: Dict[str, float] = {}
         for key, raw in (self.weights or {}).items():
             name = str(key)
@@ -54,13 +75,15 @@ class TargetHoldings:
         arr = np.asarray(weights, dtype=np.float64).reshape(-1)
         if arr.size != len(symbols):
             raise ValueError(f"权重长度 {arr.size} 与股票数 {len(symbols)} 不一致")
-        sparse = {str(sym): float(w) for sym, w in zip(symbols, arr) if np.isfinite(w) and w > _EPS}
+        selected = np.flatnonzero(np.isfinite(arr) & (arr > _EPS))
+        sparse = {str(symbols[i]): float(arr[i]) for i in selected}
         return cls(asof=str(asof), execute_on=execute_on, weights=sparse)
 
-    def aligned(self, symbols: Sequence[str], *, drop_unknown: bool = True) -> np.ndarray:
+    def aligned(self, symbols: Sequence[str], *, drop_unknown: bool = True, index=None) -> np.ndarray:
         """按 symbols 展开为向量；未出现的票为 0。"""
         out = np.zeros(len(symbols), dtype=np.float64)
-        index = {str(sym): i for i, sym in enumerate(symbols)}
+        if index is None:
+            index = {str(sym): i for i, sym in enumerate(symbols)}
         unknown = []
         for name, weight in self.weights.items():
             loc = index.get(name)

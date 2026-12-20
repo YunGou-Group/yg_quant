@@ -8,6 +8,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from .backtest import Engine, EngineResult, OpenFillExecutor, PanelStore, summarize, trades_frame
+from .backtest.dataset import BacktestDataset
 from .context import DayContext
 from .fill import Broker, FillReport
 from .holdings import TargetHoldings
@@ -15,7 +16,10 @@ from .allocators import Allocator, EqualWeight, MinVol, get_allocator
 from .strategy import Strategy
 from .live import QmtOrderPlan, plan_live, to_qmt_code
 
+from .run import run_backtest, BacktestResult
+
 __all__ = [
+    "run_backtest", "BacktestResult", "BacktestDataset",
     "Broker",
     "DayContext",
     "Engine",

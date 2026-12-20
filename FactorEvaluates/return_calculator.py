@@ -7,12 +7,9 @@ from __future__ import annotations
 from collections import OrderedDict
 from typing import Tuple
 
-import numpy as np
 import pandas as pd
 
-
-# 与分层净值路径同一上下限：坏价/漏复权会造成 100× 伪收益，不截断会把整张图拉爆。
-FWD_RETURN_CLIP = (-0.999, 10.0)
+from DataStore.returns import ENTRY_LAG, FWD_RETURN_CLIP, price_return
 
 
 class ReturnCalculator:
@@ -61,10 +58,7 @@ class ReturnCalculator:
         return self.label(horizon), self.ASOF
 
     def _compute(self, n: int) -> pd.DataFrame:
-        entry = self.open.shift(-1)
-        exit_px = self.open.shift(-(1 + n))
-        ret = exit_px / entry - 1.0
-        ret = ret.replace([np.inf, -np.inf], np.nan)
-        ret = ret.where(entry.notna() & exit_px.notna() & (entry != 0))
-        lo, hi = FWD_RETURN_CLIP
-        return ret.clip(lower=lo, upper=hi)
+        entry = self.open.shift(-ENTRY_LAG)
+        exit_px = self.open.shift(-(ENTRY_LAG + n))
+        return pd.DataFrame(price_return(entry.to_numpy(), exit_px.to_numpy()),
+                            index=entry.index, columns=entry.columns)

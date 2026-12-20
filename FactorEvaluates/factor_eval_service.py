@@ -30,6 +30,7 @@ DEFAULT_METRICS = (
     "rolling_ic",
     "long_short_term_consistency",
     "quantile",
+    "factor_shape",
     "coverage_rate",
 )
 
@@ -269,7 +270,7 @@ class FactorEvalService:
             panel = self.factor_loader.load(factor_name)
             if panel.empty:
                 raise ValueError(f"因子 {factor_name} 没有数据")
-            panel = panel.copy()
+            panel = panel.copy(deep=False)
             panel.index = pd.to_datetime(panel.index).strftime("%Y-%m-%d")
             panel.columns = [str(col) for col in panel.columns]
             self._factor_panel = panel.sort_index()
@@ -344,7 +345,7 @@ class FactorEvalService:
             if panel is None or panel.empty:
                 logger.warning("风格 %s 为空，跳过", name)
                 continue
-            panel = panel.copy()
+            panel = panel.copy(deep=False)
             panel.index = pd.to_datetime(panel.index).strftime("%Y-%m-%d")
             panel.columns = [str(col) for col in panel.columns]
             raw[name] = panel.reindex(index=mask.index, columns=mask.columns)
@@ -363,7 +364,7 @@ class FactorEvalService:
         )
         t_xt = time.perf_counter()
         exposures = ExposureEngine().build(
-            raw, mask, industry_codes=codes, industry_labels=labels
+            raw, mask, industry_codes=codes, industry_labels=labels, compact=True
         )
         print(
             f"[eval] X_T 列={len(exposures.names)} "

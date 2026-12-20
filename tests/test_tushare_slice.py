@@ -408,3 +408,51 @@ def test_index_weight_early_month_has_no_new_snapshot(monkeypatch):
         "20260903",
     )
     assert out.empty
+
+
+def test_session_shared_budget_handles_errors_then_empty_without_repeating_daily(monkeypatch):
+    from DailyUpdates.data_fetcher.data_fetcher import DataFetcher, MarketDayUnavailable
+    from types import SimpleNamespace
+    calls = []
+    sleeps = []
+
+    def daily(**kwargs):
+        calls.append("daily")
+        if kwargs["offset"]:
+            return pd.DataFrame()
+        return pd.DataFrame({"ts_code": ["000001.SZ"], "trade_date": ["20191025"], "close": [10.]})
+
+    def basic(**kwargs):
+        calls.append("basic")
+        if calls.count("basic") < 20:
+            raise OSError("temporary")
+        return pd.DataFrame()
+
+    monkeypatch.setattr("tushare.pro_api", lambda token: SimpleNamespace(daily=daily, daily_basic=basic))
+    monkeypatch.setattr("time.sleep", sleeps.append)
+    config = {name: dict(data_source="Tushare", token="test", api_name=name, fields=["ts_code", "trade_date", "close"])
+              for name in ("daily", "daily_basic")}
+    with pytest.raises(MarketDayUnavailable, match="20191025 daily_basic"):
+        DataFetcher().fetch_market_datasets(config, "20191025", "20191025", expected_session=True)
+    assert calls.count("daily") == 2  # 一个数据页及末尾空页
+    assert calls.count("basic") == 61
+    assert sleeps == [1] * 60
+
+
+def test_session_retries_until_last_attempt_and_skips_unpublished_or_optional(monkeypatch):
+    from DailyUpdates.data_fetcher.data_fetcher import _fetch_session
+    sleeps = []
+    monkeypatch.setattr("time.sleep", sleeps.append)
+    frame = pd.DataFrame({"ts_code": ["000001.SZ"], "trade_date": ["20191025"]})
+    def fake(*args):
+        return frame if len(sleeps) == 60 else pd.DataFrame()
+    assert _fetch_session(fake, "daily", {}, "20191025") is frame
+    assert len(sleeps) == 60
+    sleeps.clear()
+    assert _fetch_session(fake, "daily", {}, pd.Timestamp.today().strftime("%Y%m%d")).empty
+    assert _fetch_session(fake, "stk_limit", {"optional": True}, "20191025").empty
+    def denied(*args):
+        raise RuntimeError("没有接口访问权限")
+    with pytest.raises(RuntimeError, match="权限"):
+        _fetch_session(denied, "daily", {}, "20191025")
+    assert not sleeps

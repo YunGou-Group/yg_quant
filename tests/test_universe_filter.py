@@ -184,7 +184,7 @@ class HaltMarkTests(unittest.TestCase):
             mask=np.ones((4, 2), dtype=bool),
             delist_on=[dates[2], ""],
         )
-        result = Engine(store, initial_cash=10_000.0, commission=0.0, stamp=0.0, slippage=0.0, min_commission=0.0).run(
+        result = Engine(store, delist_mode="last_price", initial_cash=10_000.0, commission=0.0, stamp=0.0, slippage=0.0, min_commission=0.0).run(
             _HoldOne()
         )
         self.assertGreater(result.weights[1, 0], 0.99)

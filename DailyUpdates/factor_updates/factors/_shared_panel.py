@@ -16,6 +16,10 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from DailyUpdates.factor_updates.cache import register_cleanup
+
+from DataStore.financial_pit import financial_dates
+
 _LOCK = threading.RLock()
 _FRAME_CACHE: Dict[int, Tuple[weakref.ReferenceType, pd.DataFrame]] = {}
 _WIDE_CACHE: Dict[int, Tuple[weakref.ReferenceType, Dict[str, pd.DataFrame]]] = {}
@@ -32,6 +36,14 @@ def _alive(cache: dict, obj: pd.DataFrame):
     return None
 
 
+def iso_trade_dates(values: pd.Series) -> pd.Series:
+    """只格式化不同的交易日，长表中的同日记录复用字符串。"""
+    codes, unique = pd.factorize(values, sort=False)
+    formatted = pd.to_datetime(unique).strftime("%Y-%m-%d").to_numpy()
+    lookup = np.append(formatted, np.nan)
+    return pd.Series(lookup[codes], index=values.index, name=values.name)
+
+
 def stock_frame(data: pd.DataFrame) -> pd.DataFrame:
     """规范化长表。同一行情对象复用，供价量 / 财务 / 风格引擎共享。"""
     with _LOCK:
@@ -44,10 +56,12 @@ def stock_frame(data: pd.DataFrame) -> pd.DataFrame:
         frame = frame.rename(columns={"symbol": "ts_code"})
     if "trade_date" not in frame.columns and "date" in frame.columns:
         frame = frame.rename(columns={"date": "trade_date"})
-    frame = frame.copy()
-    frame["trade_date"] = pd.to_datetime(frame["trade_date"]).dt.strftime("%Y-%m-%d")
+    frame = frame.copy(deep=False)
+    frame["trade_date"] = iso_trade_dates(frame["trade_date"])
     frame["ts_code"] = frame["ts_code"].astype(str)
-    frame = frame.loc[~frame["ts_code"].str.startswith("index_")]
+    index_rows = frame["ts_code"].str.startswith("index_")
+    if index_rows.any():
+        frame = frame.loc[~index_rows]
     frame = frame.sort_values(["ts_code", "trade_date"])
 
     with _LOCK:
@@ -71,6 +85,10 @@ def to_wide(frame: pd.DataFrame, field: str) -> pd.DataFrame:
     wide = frame.pivot(index="trade_date", columns="ts_code", values=field)
     wide = wide.apply(pd.to_numeric, errors="coerce")
     wide = wide.sort_index()
+    if field == "close":
+        # Cache the wrapper once so price, style and financial templates share it.
+        from DailyUpdates.factor_updates.day_runtime import as_fast_frame
+        wide = as_fast_frame(wide)
 
     with _LOCK:
         bucket = _alive(_WIDE_CACHE, frame)
@@ -81,14 +99,6 @@ def to_wide(frame: pd.DataFrame, field: str) -> pd.DataFrame:
             return bucket[field]
         bucket[field] = wide
         return wide
-
-
-def _event_timestamps(values: pd.Series) -> pd.Series:
-    """公告日、报告期统一成时间戳。8 位数字按 YYYYMMDD 解析。"""
-    if pd.api.types.is_numeric_dtype(values):
-        text = pd.to_numeric(values, errors="coerce").astype("Int64").astype(str)
-        return pd.to_datetime(text, format="%Y%m%d", errors="coerce")
-    return pd.to_datetime(values, errors="coerce")
 
 
 def events_to_wide(
@@ -109,7 +119,7 @@ def events_to_wide(
         return empty
     calendar = pd.Index(pd.to_datetime(out_index).strftime("%Y-%m-%d"))
     cal_ts = pd.to_datetime(calendar)
-    ann = _event_timestamps(piece["ann_date"])
+    ann = financial_dates(piece["ann_date"])
     pos = np.full(len(piece), len(calendar), dtype=np.int64)
     known = ann.notna().to_numpy()
     if known.any():
@@ -119,12 +129,13 @@ def events_to_wide(
     if piece.empty:
         return empty
     piece["visible"] = calendar.to_numpy()[pos[keep]]
+    piece["_ann"] = ann.to_numpy()[keep]
     if "end_date" in piece.columns:
-        piece["end_date"] = _event_timestamps(piece["end_date"])
+        piece["end_date"] = financial_dates(piece["end_date"])
         piece = piece.dropna(subset=["end_date"])
         if piece.empty:
             return empty
-        sort_cols = ["ts_code", "end_date", "visible"]
+        sort_cols = ["ts_code", "end_date", "visible", "_ann"]
         if "update_flag" in piece.columns:
             sort_cols.append("update_flag")
         piece = piece.sort_values(sort_cols, kind="mergesort")
@@ -136,7 +147,7 @@ def events_to_wide(
         piece = piece.loc[end_ord.eq(running)].copy()
         piece = piece.drop_duplicates(["ts_code", "visible"], keep="last")
     else:
-        sort_cols = ["ts_code", "visible"]
+        sort_cols = ["ts_code", "visible", "_ann"]
         if "update_flag" in piece.columns:
             sort_cols.append("update_flag")
         piece = piece.sort_values(sort_cols, kind="mergesort")
@@ -163,6 +174,7 @@ def wide_to_long(wide: pd.DataFrame, start_date: Optional[str] = None) -> pd.Dat
     return stacked.reset_index(drop=True)
 
 
+@register_cleanup
 def clear_panel_cache() -> None:
     with _LOCK:
         _FRAME_CACHE.clear()

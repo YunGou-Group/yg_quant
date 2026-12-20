@@ -19,6 +19,8 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from DataStore.returns import training_window, price_return
+
 from StrategyEngine.allocators import Allocator, EqualWeight
 from StrategyEngine.context import DayContext
 from StrategyEngine.holdings import TargetHoldings
@@ -115,9 +117,7 @@ def combine_scores_icir(
         j = i + int(horizon)
         c0 = close[i]
         c1 = close[j]
-        with np.errstate(invalid="ignore", divide="ignore"):
-            y = c1 / c0 - 1.0
-        y = np.where(np.isfinite(c0) & (c0 > 0) & np.isfinite(c1) & (c1 > 0), y, np.nan)
+        y = price_return(c0, c1)
         uni = mask[i]
         for k, (panel, sign) in enumerate(zip(factor_hist, signs)):
             raw = np.asarray(panel[i], dtype=np.float64) * float(sign)
@@ -242,21 +242,22 @@ class IcirWeightedTopK(Strategy):
         return [name for name, _ in self.legs]
 
     def _icir_score(self, ctx: DayContext) -> np.ndarray:
-        need = self.lookback + self.horizon
-        close = ctx.history("close", need)
+        need, entry_prices = training_window(ctx, self.lookback, self.horizon)
         mask = ctx.mask_history(need)
         signs = [sign for _, sign in self.legs]
         factor_hist = [ctx.history(name, need) for name, _ in self.legs]
         score, weights = combine_scores_icir(
             factor_hist,
             signs,
-            close,
+            entry_prices,
             mask,
             lookback=self.lookback,
             horizon=self.horizon,
             min_obs=self.min_obs,
             min_ic_days=self.min_ic_days,
         )
+        if weights is None:
+            ctx.model_fallback = "icir_equal_weight"
         self.last_weights = weights
         return score
 
@@ -270,10 +271,7 @@ class IcirWeightedTopK(Strategy):
         ranked = np.where(tradable, values, -np.inf)
         k = int(min(self.n, int(tradable.sum())))
         if k <= 0:
-            weights = np.zeros(len(ctx.symbols))
-            return self._gate.remember(
-                TargetHoldings.from_array(ctx.asof, ctx.execute_on, ctx.symbols, weights)
-            )
+            return self._gate.missing(ctx)
         pick = np.argpartition(ranked, -k)[-k:]
         pick = pick[tradable[pick]]
         weights = self.allocator.size(ctx, pick)

@@ -36,23 +36,7 @@ from DailyUpdates.storage.financial_schema import (
 )
 
 
-def main():
-    parser = argparse.ArgumentParser(description="行情调度 + 因子更新")
-    parser.add_argument(
-        "--start",
-        default=os.getenv("YG_QUANT_START_DATE") or None,
-        help="可选起点 YYYYMMDD；空库默认仍为 20050101",
-    )
-    args = parser.parse_args()
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
-    db_path = str(default_db_path())
-
-    tushare_token = os.getenv("TUSHARE_TOKEN", "").strip()
-
-    end_date = os.getenv("YG_QUANT_END_DATE") or datetime.now().strftime("%Y%m%d")
+def build_dataset_config(tushare_token: str) -> dict:
     # 备用 Akshare（全市场按股拉取，比 Tushare 慢很多；验证时再解开）---
     # 可选限股票：在 daily / daily_basic / adj_factor / stk_limit / fina_indicator
     # 配置里加 'symbols': ['000001', '600000'] 做冒烟。
@@ -231,7 +215,7 @@ def main():
     # --- 当前启用：Tushare ---
     if not tushare_token:
         raise RuntimeError("请先设置 TUSHARE_TOKEN 环境变量")
-    dataset_config = {
+    return {
         'daily': {
             'data_source': 'Tushare',  # 数据源：Tushare
             'data_type': 'daily',      # 数据类型：日频行情
@@ -445,9 +429,41 @@ def main():
         },
     }
 
+
+def main():
+    parser = argparse.ArgumentParser(description="行情调度 + 因子更新")
+    parser.add_argument(
+        "--start",
+        default=os.getenv("YG_QUANT_START_DATE") or None,
+        help="可选起点 YYYYMMDD；空库默认仍为 20050101",
+    )
+    recovery = parser.add_mutually_exclusive_group()
+    recovery.add_argument("--resume-initial", action="store_true",
+                        help="首次接管旧版未生成配置快照的初始化，保留已写入的日线")
+    recovery.add_argument("--repair-limits", action="store_true",
+                        help="仅从旧版后缀列修复官方涨跌停价格，不联网或更新因子")
+    args = parser.parse_args()
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    db_path = str(default_db_path())
+
+    if args.repair_limits:
+        if not Path(db_path).is_file():
+            parser.error("找不到待修复的数据库")
+        count = SQLiteStorage(db_path).repair_official_limits()
+        logging.info("已修复 %d 行旧版涨跌停价格", count)
+        return
+    tushare_token = os.getenv("TUSHARE_TOKEN", "").strip()
+
+    end_date = os.getenv("YG_QUANT_END_DATE") or datetime.now().strftime("%Y%m%d")
+    dataset_config = build_dataset_config(tushare_token)
     logger = logging.getLogger("main_scheduler")
     scheduler = UnifiedScheduler(db_path=db_path)
 
+    if args.resume_initial:
+        scheduler.resume_initialization(dataset_config, args.start)
     result = scheduler.execute_schedule(
         dataset_config=dataset_config,
         end_date=end_date,

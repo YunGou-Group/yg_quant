@@ -47,6 +47,9 @@ class BatchEvalRequest(BaseModel):
     n_quantiles: Optional[int] = None
     batch_size: Optional[int] = None
     n_workers: Optional[int] = None
+    memory_target: float = .85
+    memory_reserve: float = .10
+    adaptive_workers: bool = True
     overwrite: bool = False
     corr_date_stride: Optional[int] = None
 

@@ -10,6 +10,10 @@ from typing import Dict, Optional, Set
 import numpy as np
 import pandas as pd
 
+from DailyUpdates.factor_updates.cache import PanelCache, register_cleanup
+
+from DataStore.financial_pit import financial_dates, version_events
+
 from DailyUpdates.factor_updates.factors._fin_io import (
     read_financial_indicator_raw,
     read_financial_statement_raw,
@@ -151,8 +155,8 @@ class FinEngine:
         self._fin = self._load_financial(financial)
         self._injected_statements = statements
         self._stmt_frames: Dict[str, pd.DataFrame] = {}
-        self._pit: Dict[str, pd.DataFrame] = {}
-        self._derived: Dict[str, pd.DataFrame] = {}
+        self._pit = PanelCache()
+        self._derived = PanelCache()
         self._memo_lock = threading.RLock()
 
     def _normalize_events(self, frame: Optional[pd.DataFrame]) -> pd.DataFrame:
@@ -164,6 +168,9 @@ class FinEngine:
         if "ts_code" not in out.columns:
             return pd.DataFrame()
         out["ts_code"] = out["ts_code"].astype(str)
+        for key in ("ann_date", "end_date"):
+            if key in out:
+                out[key] = financial_dates(out[key])
         if "update_flag" in out.columns:
             out = out.sort_values(["ts_code", "ann_date", "update_flag"])
         else:
@@ -180,7 +187,7 @@ class FinEngine:
             return frame
         for name in PERCENT_FIELDS:
             if name in frame.columns:
-                frame[name] = scale_percent_ratio(frame[name])
+                frame[name] = pd.to_numeric(frame[name], errors="coerce") / 100.0
         return frame
 
     def _load_statement_table(self, table: str) -> pd.DataFrame:
@@ -214,7 +221,10 @@ class FinEngine:
                 np.nan, index=self.template.index, columns=self.template.columns
             )
         else:
-            events = self._fin[["ts_code", "ann_date", field]].rename(
+            cols = ["ts_code", "ann_date", field]
+            if "end_date" in self._fin:
+                cols.append("end_date")
+            events = self._fin[cols].rename(
                 columns={field: "value"}
             )
             events["value"] = pd.to_numeric(events["value"], errors="coerce")
@@ -240,7 +250,10 @@ class FinEngine:
                 np.nan, index=self.template.index, columns=self.template.columns
             )
         else:
-            piece = events[["ts_code", "ann_date", field]].rename(
+            cols = ["ts_code", "ann_date", field]
+            if "end_date" in events:
+                cols.append("end_date")
+            piece = events[cols].rename(
                 columns={field: "value"}
             )
             piece["value"] = pd.to_numeric(piece["value"], errors="coerce")
@@ -377,36 +390,13 @@ class FinEngine:
     def _prep_field(self, src: pd.DataFrame, field: str) -> pd.DataFrame:
         if src is None or src.empty or field not in src.columns:
             return pd.DataFrame()
-        ev = src[["ts_code", "ann_date", "end_date", field]].copy()
-        ev["value"] = pd.to_numeric(ev[field], errors="coerce")
-        ev["ann_date"] = ev["ann_date"].astype(str)
-        ev["end_date"] = ev["end_date"].astype(str)
-        if "update_flag" in src.columns:
-            ev = ev.assign(update_flag=src["update_flag"])
-            ev = ev.sort_values(["ts_code", "end_date", "ann_date", "update_flag"])
-        else:
-            ev = ev.sort_values(["ts_code", "end_date", "ann_date"])
-        ev = ev.dropna(subset=["value"])
-        ev = ev.drop_duplicates(["ts_code", "end_date"], keep="last")
-        return ev[["ts_code", "ann_date", "end_date", "value"]]
+        cols = ["ts_code", "ann_date", "end_date", field]
+        if "update_flag" in src:
+            cols.append("update_flag")
+        return src[cols].rename(columns={field: "value"})
 
     def _prep_fin_field(self, field: str) -> pd.DataFrame:
         return self._prep_field(self._fin, field)
-
-    @staticmethod
-    def _prior_end(end: str) -> str:
-        raw = str(end).strip()
-        stamp = raw.replace("-", "").replace("/", "")[:8]
-        if len(stamp) < 8 or not stamp.isdigit():
-            return ""
-        try:
-            year = int(stamp[:4]) - 1
-        except ValueError:
-            return ""
-        ymd = f"{year:04d}{stamp[4:8]}"
-        if "-" in raw:
-            return f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:8]}"
-        return ymd
 
     def _yoy_wide(
         self,
@@ -423,64 +413,23 @@ class FinEngine:
                     field, how, annual_only=annual_only, events=self._prep_fin_field(field)
                 ),
             )
-        ev = events.copy()
-        if ev.empty:
-            return self._empty()
-        if annual_only:
-            ev = ev[ev["end_date"].map(is_annual_end)]
-        if ev.empty:
-            return self._empty()
-        ev = ev.copy()
-        ev["prior_end"] = ev["end_date"].map(self._prior_end)
-        prior = ev.rename(columns={"value": "prior", "end_date": "pe"})
-        merged = ev.merge(
-            prior[["ts_code", "pe", "prior"]],
-            left_on=["ts_code", "prior_end"],
-            right_on=["ts_code", "pe"],
-            how="left",
-        )
-        curr = merged["value"]
-        prev = merged["prior"]
-        if how == "chg":
-            merged["value"] = curr / prev - 1.0
-        elif how == "ratio":
-            merged["value"] = curr / prev
-        elif how == "inv_ratio":
-            merged["value"] = prev / curr
-        else:
-            raise KeyError(f"未知同比方式: {how}")
-        return _events_to_wide(
-            merged[["ts_code", "ann_date", "value"]],
-            self.template.index,
-            self.template.columns,
-        )
+        def ratio(values, end):
+            current = values[end]
+            prior = values.get(end - 10000)
+            if how == "inv_ratio":
+                current, prior = prior, current
+            if current is not None and prior:
+                return current / prior - float(how == "chg")
 
-    def _annual_rows(self, field: str) -> pd.DataFrame:
-        ev = self._prep_fin_field(field)
-        if ev.empty:
-            return ev
-        return ev[ev["end_date"].map(is_annual_end)].copy()
+        result = version_events(events, "value", ratio, annual=annual_only)
+        return _events_to_wide(result, self.template.index, self.template.columns)
 
-    def _roll_annual(
-        self, field: str, years: int, min_years: int, reducer
-    ) -> pd.DataFrame:
-        ev = self._annual_rows(field)
-        if ev.empty:
-            return self._empty()
-        rows = []
-        for code, group in ev.groupby("ts_code", sort=False):
-            group = group.sort_values("end_date")
-            values = group["value"].to_numpy(dtype=np.float64)
-            anns = group["ann_date"].to_list()
-            for i in range(len(group)):
-                start = max(0, i - years + 1)
-                stat = reducer(values[start : i + 1])
-                if stat is None or not np.isfinite(stat):
-                    continue
-                rows.append((code, anns[i], float(stat)))
-        if not rows:
-            return self._empty()
-        events = pd.DataFrame(rows, columns=["ts_code", "ann_date", "value"])
+    def _roll_annual(self, field, years, min_years, reducer):
+        def rolling(values, end):
+            window = [values[k] for k in sorted(values) if k <= end][-years:]
+            if len(window) >= min_years:
+                return reducer(np.asarray(window, dtype=np.float64))
+        events = version_events(self._fin, field, rolling, annual=True)
         return _events_to_wide(events, self.template.index, self.template.columns)
 
     @staticmethod
@@ -580,22 +529,14 @@ class FinEngine:
         return self._yoy_wide("arturn_days", "ratio", annual_only=True)
 
     def _SGAI(self) -> pd.DataFrame:
-        sale = self._prep_fin_field("saleexp_to_gr")
-        admin = self._prep_fin_field("adminexp_of_gr")
-        if sale.empty or admin.empty:
+        fields = ["saleexp_to_gr", "adminexp_of_gr"]
+        if not set(fields).issubset(self._fin):
             return self._empty()
-        merged = sale.merge(
-            admin,
-            on=["ts_code", "end_date"],
-            how="inner",
-            suffixes=("_s", "_a"),
-        )
-        merged["value"] = merged["value_s"] + merged["value_a"]
-        merged["ann_date"] = merged["ann_date_s"]
-        events = merged[["ts_code", "ann_date", "end_date", "value"]]
-        return self._yoy_wide(
-            "saleexp_to_gr", "ratio", annual_only=True, events=events
-        )
+        keys = ["ts_code", "end_date"]
+        # Carry components only inside the same period, in announcement order.
+        data = self._fin.copy()
+        data["value"] = data.groupby(keys, sort=False)[fields].ffill().sum(axis=1, min_count=2)
+        return self._yoy_wide("value", "ratio", annual_only=True, events=data)
 
     def _rnoa_ttm(self) -> pd.DataFrame:
         return self.pit("op_of_gr") * self.pit("assets_turn")
@@ -611,44 +552,12 @@ class FinEngine:
         )
 
     def _DEGM_8y(self) -> pd.DataFrame:
-        def _calc() -> pd.DataFrame:
-            ev = self._annual_rows("grossprofit_margin")
-            if ev.empty:
-                return self._empty()
-            ev = ev.copy()
-            ev["prior_end"] = ev["end_date"].map(self._prior_end)
-            prior = ev.rename(columns={"value": "prior", "end_date": "pe"})
-            merged = ev.merge(
-                prior[["ts_code", "pe", "prior"]],
-                left_on=["ts_code", "prior_end"],
-                right_on=["ts_code", "pe"],
-                how="left",
-            )
-            merged["value"] = merged["value"] / merged["prior"] - 1.0
-            degm = merged.dropna(subset=["value"])[
-                ["ts_code", "ann_date", "end_date", "value"]
-            ]
-            if degm.empty:
-                return self._empty()
-            rows = []
-            for code, group in degm.groupby("ts_code", sort=False):
-                group = group.sort_values("end_date")
-                values = group["value"].to_numpy(dtype=np.float64)
-                anns = group["ann_date"].to_list()
-                for i in range(len(group)):
-                    start = max(0, i - 7)
-                    stat = self._geom_one_plus(values[start : i + 1], 4)
-                    if not np.isfinite(stat):
-                        continue
-                    rows.append((code, anns[i], float(stat)))
-            if not rows:
-                return self._empty()
-            events = pd.DataFrame(rows, columns=["ts_code", "ann_date", "value"])
-            return _events_to_wide(
-                events, self.template.index, self.template.columns
-            )
-
-        return self._memo("DEGM_8y", _calc)
+        def rolling(values, end):
+            ratios = [values[k] / values[k - 10000] - 1.0
+                      for k in sorted(values) if k <= end and values.get(k - 10000)]
+            return self._geom_one_plus(np.asarray(ratios[-8:]), 4)
+        events = version_events(self._fin, "grossprofit_margin", rolling, annual=True)
+        return _events_to_wide(events, self.template.index, self.template.columns)
 
     def _margin_stability(self) -> pd.DataFrame:
         def _reducer(window: np.ndarray) -> float:
@@ -797,6 +706,12 @@ class FinEngine:
         )
 
 
+@register_cleanup
+def clear_engine_cache() -> None:
+    with _LOCK:
+        _CACHE.clear()
+
+
 def get_fin_engine(
     data: pd.DataFrame,
     financial: Optional[pd.DataFrame] = None,
@@ -825,8 +740,9 @@ def extract_fin(
     start_date: Optional[str] = None,
     financial: Optional[pd.DataFrame] = None,
     statements: Optional[Dict[str, pd.DataFrame]] = None,
+    *, as_panel: bool = False,
 ) -> pd.DataFrame:
     wide = get_fin_engine(
         data, financial=financial, statements=statements
     ).compute(key)
-    return panel.wide_to_long(wide, start_date=start_date)
+    return wide if as_panel else panel.wide_to_long(wide, start_date=start_date)

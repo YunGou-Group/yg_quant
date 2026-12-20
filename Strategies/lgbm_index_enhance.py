@@ -24,6 +24,7 @@ from DailyUpdates.storage import SQLiteStorage
 from StrategyEngine.context import DayContext
 from StrategyEngine.holdings import TargetHoldings
 from StrategyEngine.strategy import cli_field, n_field, rebalance_field
+from Strategies._rank_sampling import RankOptions
 from Strategies.lgbm import DEFAULT_HORIZON, DEFAULT_LOOKBACK, DEFAULT_REFIT
 from Strategies.lgbm_sn import DEFAULT_BLEND, DEFAULT_SMOOTH, LgbmSizeNlTopK
 from yg_quant_repo import default_db_path
@@ -84,6 +85,7 @@ class LgbmIndexEnhanceTopK(LgbmSizeNlTopK):
             cli_field("lookback", "LGBM回看天数", "int", default=DEFAULT_LOOKBACK),
             cli_field("horizon", "LGBM持有期", "int", default=DEFAULT_HORIZON),
             cli_field("refit", "同一模型沿用交易日数", "int", default=DEFAULT_REFIT),
+            *RankOptions.fields(),
             cli_field("blend", "树分权重", "float", default=DEFAULT_BLEND),
             cli_field("smooth", "上期分数平滑", "float", default=DEFAULT_SMOOTH),
             cli_field(

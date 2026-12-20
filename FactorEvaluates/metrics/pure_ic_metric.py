@@ -92,5 +92,5 @@ class PureICMetric(BaseMetric):
         p = batch_ctx.masked_factors().shape[1]
         if pure is None or r is None:
             return {"pure_ic": np.full(p, np.nan)}
-        min_obs = int(params.get("min_obs", batch_ctx.min_obs))
+        min_obs = int(params.get("model_min_obs", params.get("min_obs", batch_ctx.min_obs)))
         return {"pure_ic": spearman_pairwise(pure, r, min_obs=min_obs)}

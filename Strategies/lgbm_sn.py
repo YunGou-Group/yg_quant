@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from DataStore.returns import training_window
+
 from StrategyEngine.context import DayContext
 from StrategyEngine.strategy import cli_field, n_field, rebalance_field
 from Strategies._factor_combo import parse_factor_list
@@ -18,6 +20,7 @@ from Strategies._style_neutralize import (
     neutralize_panel_on_expo,
     size_nlsize_expo_on_store,
 )
+from Strategies._rank_sampling import RankOptions
 from Strategies.lgbm import (
     DEFAULT_HORIZON,
     DEFAULT_LOOKBACK,
@@ -51,6 +54,7 @@ class LgbmSizeNlTopK(LgbmWeightedTopK):
             cli_field("lookback", "LGBM回看天数", "int", default=DEFAULT_LOOKBACK),
             cli_field("horizon", "LGBM持有期", "int", default=DEFAULT_HORIZON),
             cli_field("refit", "同一模型沿用交易日数", "int", default=DEFAULT_REFIT),
+            *RankOptions.fields(),
             cli_field("blend", "树分权重", "float", default=DEFAULT_BLEND),
             cli_field("smooth", "上期分数平滑", "float", default=DEFAULT_SMOOTH),
         ]
@@ -83,8 +87,7 @@ class LgbmSizeNlTopK(LgbmWeightedTopK):
         super().__init__(*args, blend=blend, smooth=smooth, **kwargs)
 
     def _lgbm_score(self, ctx: DayContext) -> np.ndarray:
-        need = self.lookback + self.horizon
-        close = ctx.history("close", need)
+        need, entry_prices = training_window(ctx, self.lookback, self.horizon, refit=self._need_refit(ctx._t))
         t0, t1 = ctx.window_bounds(need)
         mask = ctx.mask_history(need)
         signs = [sign for _, sign in self.legs]
@@ -104,15 +107,18 @@ class LgbmSizeNlTopK(LgbmWeightedTopK):
         score, fitted = combine_scores_lgbm(
             factor_hist,
             signs,
-            close,
+            entry_prices,
             mask,
             lookback=self.lookback,
             horizon=self.horizon,
             min_rows=self.min_rows,
             blend=self.blend,
+            rank_options=self.rank_options,
             model=reuse,
         )
         if self._need_refit(ctx._t):
+            if fitted is None:
+                ctx.model_fallback = "reuse_previous_model" if self.last_model is not None else "fit_unavailable"
             if fitted is not None:
                 self.last_model = fitted
                 self._fitted_t = int(ctx._t)
@@ -120,12 +126,13 @@ class LgbmSizeNlTopK(LgbmWeightedTopK):
                 score, _ = combine_scores_lgbm(
                     factor_hist,
                     signs,
-                    close,
+                    entry_prices,
                     mask,
                     lookback=self.lookback,
                     horizon=self.horizon,
                     min_rows=self.min_rows,
                     blend=self.blend,
+                    rank_options=self.rank_options,
                     model=self.last_model,
                 )
         else:

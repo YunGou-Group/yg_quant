@@ -702,27 +702,30 @@ def apply_daily_matrix(metric, ctx: EvalContext, params: Mapping) -> Dict[str, p
         mask_arr = ctx.universe_mask.to_numpy(dtype=bool, copy=False)
     n_dates = values.shape[0]
     buckets: Dict[str, list] = {}
-    style_raw = ctx.intermediates.get("style_raw")
-    from .exposure_engine import RAW_STYLE_NAMES, SIZE_NAME, standardize_raw_styles
+    from .exposure_engine import RAW_STYLE_NAMES, SIZE_NAME, transform_style_arrays
 
-    size_panel = style_raw.get("style_size") if isinstance(style_raw, Mapping) else None
-    try:
-        size_col = list(RAW_STYLE_NAMES).index(SIZE_NAME)
-    except ValueError:
-        size_col = 0
+    style_panels = None
+    if "style_raw" in getattr(metric, "engine_requires", ()):
+        style_panels = ctx.intermediates.get("standardized_styles")
+        if style_panels is None:
+            model = ctx.intermediates.get("style_exposures")
+            raw = ctx.intermediates.get("style_raw") or {}
+            if model is not None:
+                panels = model.align(factor.index, factor.columns).panels
+                style_panels = {k: v.to_numpy(copy=False) for k, v in panels.items() if k in RAW_STYLE_NAMES}
+            elif SIZE_NAME in raw:
+                data = {k: v.reindex(index=factor.index, columns=factor.columns).to_numpy(copy=False)
+                        for k, v in raw.items() if k in RAW_STYLE_NAMES}
+                use = mask_arr if mask_arr is not None else np.ones(values.shape, bool)
+                style_panels = transform_style_arrays(data, use)
+            ctx.intermediates["standardized_styles"] = style_panels
     for i in range(n_dates):
         mask = mask_arr[i] if mask_arr is not None else np.ones(values.shape[1], dtype=bool)
-        mask = np.asarray(mask, dtype=bool)
-        barra = None
-        size = None
-        if isinstance(style_raw, Mapping):
-            raw_barra = barra_row(ctx, i, RAW_STYLE_NAMES)
-            if raw_barra is not None:
-                barra = np.full(raw_barra.shape, np.nan, dtype=np.float64)
-                if mask.any():
-                    barra[mask] = standardize_raw_styles(raw_barra[mask], size_col=size_col)
-        if size_panel is not None:
-            size = size_panel.reindex(index=factor.index, columns=factor.columns).to_numpy(dtype=np.float64)[i]
+        barra = size = None
+        if style_panels:
+            size = style_panels[SIZE_NAME][i]
+            barra = np.column_stack([style_panels[k][i] if k in style_panels else np.full(size.shape, np.nan)
+                                     for k in RAW_STYLE_NAMES])
         batch = BatchEvalContext(
             factors=values[i, :, None],
             returns=rets[i],

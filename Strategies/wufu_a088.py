@@ -163,8 +163,9 @@ class WufuAlpha088(WufuXinChun):
             start = max(0, len(dates) - (ALPHA_APPEND + n_new - 1))
 
         def _frame(field: str) -> pd.DataFrame:
-            arr = np.asarray(store.panel_for(field), dtype=np.float64)
-            return pd.DataFrame(arr[start:], index=dates[start:], columns=symbols)
+            arr = (ctx.history(field, len(dates) - start) if "adj_factor" in store.market
+                   else np.asarray(store.panel_for(field)[start:], dtype=np.float64))
+            return pd.DataFrame(arr, index=dates[start:], columns=symbols)
 
         if start == 0:
             logger.info("计算 ETF 截面 Alpha088，%s 日 × %s 只", len(dates), len(symbols))

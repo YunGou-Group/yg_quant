@@ -43,7 +43,9 @@ ENGINE_ARG_KEYS = frozenset(
         "account",
         "run",
         "qmt_json",
-        "commission",
+        "delist_mode",
+    "result_mode",
+    "commission",
         "stamp",
         "slippage",
         "min_commission",
@@ -178,7 +180,7 @@ def add_cli_arguments(parser: Any, specs: Optional[Mapping[str, Type]] = None) -
     for field in merge_cli_fields(specs):
         key = str(field["key"])
         flag = "--" + key.replace("_", "-")
-        help_text = str(field.get("cli_help") or field.get("label") or key)
+        help_text = str(field.get("cli_help") or field.get("label") or key).replace("%", "%%")
         typ = str(field.get("type") or "str")
         if typ == "bool":
             parser.add_argument(flag, dest=key, action="store_true", default=False, help=help_text)

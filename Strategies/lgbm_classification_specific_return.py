@@ -22,6 +22,8 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from DataStore.returns import ENTRY_LAG
+
 from FactorEvaluates.exposure_engine import RAW_STYLE_NAMES
 from StrategyEngine.allocators import Allocator, EqualWeight
 from StrategyEngine.context import DayContext
@@ -42,7 +44,7 @@ from Strategies.lgbm import (
     _day_stride,
     _try_lightgbm,
 )
-from Strategies.lgbm_barra import _window2, barra_book
+from Strategies.lgbm_barra import specific_window
 from Strategies.rebalance_schedule import RebalanceGate, RebalanceSpec, parse_rebalance, spec_from_cli
 
 logger = logging.getLogger("Strategies.lgbm_classification_specific_return")
@@ -377,13 +379,10 @@ class LgbmClassificationSpecificReturnTopK(Strategy):
         return int(t) - int(self._fitted_t) >= int(self.refit)
 
     def _lgbm_score(self, ctx: DayContext) -> np.ndarray:
-        need = self.lookback + self.horizon
+        need = self.lookback + self.horizon + ENTRY_LAG if self._need_refit(ctx._t) else 1
         t = int(ctx._t)
-        book = barra_book(
-            ctx._store, self.horizon, 60, "resid", 2.0, through=t, owner=self
-        )
-        mask = _window2(ctx._store.mask, t, need)
-        specific = _window2(book.label, t, need)
+        mask = ctx.mask_history(need)
+        specific = specific_window(self, ctx, need)
         signs = [sign for _, sign in self.legs]
         factor_hist = [ctx.history(name, need) for name, _ in self.legs]
         reuse = None if self._need_refit(t) else self.last_model
@@ -400,6 +399,8 @@ class LgbmClassificationSpecificReturnTopK(Strategy):
             model=reuse,
         )
         if self._need_refit(t):
+            if fitted is None:
+                ctx.model_fallback = "reuse_previous_model" if self.last_model is not None else "fit_unavailable"
             if fitted is not None:
                 self.last_model = fitted
                 self._fitted_t = t
@@ -436,10 +437,7 @@ class LgbmClassificationSpecificReturnTopK(Strategy):
         ranked = np.where(tradable, values, -np.inf)
         k = int(min(self.n, int(tradable.sum())))
         if k <= 0:
-            weights = np.zeros(len(ctx.symbols))
-            return self._gate.remember(
-                TargetHoldings.from_array(ctx.asof, ctx.execute_on, ctx.symbols, weights)
-            )
+            return self._gate.missing(ctx)
         pick = np.argpartition(ranked, -k)[-k:]
         pick = pick[tradable[pick]]
         weights = self.allocator.size(ctx, pick)

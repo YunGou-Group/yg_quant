@@ -27,6 +27,7 @@ from DataStore import MarketPanelLoader
 from StrategyEngine.allocators import Allocator, EqualWeight
 from StrategyEngine.context import DayContext
 from StrategyEngine.holdings import TargetHoldings
+from trading_costs import default_costs
 from StrategyEngine.strategy import Strategy, n_field, rebalance_field
 from Strategies.rebalance_schedule import RebalanceGate, RebalanceSpec, parse_rebalance, spec_from_cli
 
@@ -507,12 +508,7 @@ class WufuEtf(Strategy):
     def cost_kwargs(cls, args=None) -> dict:
         """场内基金：沿用全局万一佣金 / 滑点 / 最低 5 元，印花税为 0。"""
         del args
-        return {
-            "commission": 0.0001,
-            "stamp": 0.0,
-            "slippage": 0.00258,
-            "min_commission": 5.0,
-        }
+        return default_costs(stamp=0.0)
 
     @classmethod
     def warmup(cls, args) -> int:

@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-from FactorEvaluates.exposure_engine import (
+from RiskModel.exposure import (
     INDUSTRY_PREFIX,
     NLSIZE_NAME,
     RAW_STYLE_NAMES,
@@ -27,8 +27,9 @@ from FactorEvaluates.exposure_engine import (
     is_industry_col,
 )
 from DataStore import FactorPanelLoader, MarketPanelLoader
-from FactorEvaluates.industry_panel import load_l1_code_panel
-from FactorEvaluates.style_return_engine import StyleReturnEngine
+from RiskModel.industry import load_l1_code_panel
+from RiskModel.attribution import decompose
+from RiskModel.style_returns import StyleReturnEngine
 from Universes.catalog import build_mask
 
 from . import ledger
@@ -65,24 +66,25 @@ LOCAL_TO_BARRA: Dict[str, str] = {
 FACTOR_LABELS: Dict[str, str] = {
     "beta": "贝塔",
     "momentum": "动量",
-    "size": "规模",
+    "size": "市值",
     "earnings_yield": "盈利收益",
     "residual_volatility": "残余波动",
     "growth": "成长",
     "leverage": "杠杆",
     "liquidity": "流动性",
     "book_to_price": "账面市值比",
-    "non_linear_size": "非线性规模",
+    "non_linear_size": "非线性市值",
     "comovement": "市场联动",
     "Specific": "特异收益",
-    "Residual": "未解释残差",
+    "Residual": "账本与模型差异",
+    "Uncovered": "未覆盖贡献",
 }
 
 GROUP_STYLE = "风格偏好"
 GROUP_INDUSTRY = "行业偏好"
 GROUP_MARKET = "市场联动"
 GROUP_SPECIFIC = "特异收益"
-GROUP_ORDER = (GROUP_STYLE, GROUP_INDUSTRY, GROUP_MARKET, GROUP_SPECIFIC)
+GROUP_ORDER = (GROUP_STYLE, GROUP_INDUSTRY, GROUP_MARKET, GROUP_SPECIFIC, "未覆盖贡献", "账本与模型差异")
 
 _INDUSTRY_PREFIX = "industry:"
 
@@ -96,6 +98,7 @@ def build_factor_payload(
     *,
     benchmark_weights: Optional[Mapping[str, Mapping[str, float]]] = None,
     db_path: Optional[str] = None,
+    model_close: Optional[pd.DataFrame] = None,
 ) -> Tuple[dict, str]:
     """组合/基准期初权重 × 期初 X，乘当日截面因子收益。"""
     days = [str(d) for d in dates if str(d)]
@@ -110,6 +113,7 @@ def build_factor_payload(
             cash_by_date,
             benchmark_weights=benchmark_weights,
             db_path=db_path,
+            model_close=model_close,
         )
     except FileNotFoundError as exc:
         raise ValueError("风格 Bin 未就绪，无法做风格因子归因。") from exc
@@ -119,10 +123,15 @@ def build_factor_payload(
         raise ValueError(f"风格因子面板组装失败: {exc}") from exc
     if not payload:
         raise ValueError("风格暴露或因子收益为空，无法做风格因子归因。")
+    diagnostics = payload["coverage"]
+    incomplete = sum(day["portfolio_coverage"] < 1 - 1e-8 or day["benchmark_coverage"] < 1 - 1e-8
+                     for day in diagnostics)
+    missing = sum(day["benchmark_missing"] for day in diagnostics)
     return payload, (
         "风格因子用本地 CNE5-lite（style_* + 现算 NLSIZE + 申万一级），"
         "对应 Barra v1 十风格名；不是 RQData。因子收益是全市场截面 WLS；"
-        "行业哑变量丢掉出现最多的一个做参照并进市场联动，与评估 X_T 相同。"
+        f"覆盖不足 {incomplete} 期，缺少期初基准权重 {missing} 期。"
+        "缺少暴露但有收益时单列未覆盖贡献。缺价和账本口径差异留在账本与模型差异中。"
     )
 
 
@@ -168,12 +177,12 @@ def summarize_factor_rows(rows: Sequence[Any]) -> List[Dict[str, Any]]:
 
 
 def factor_group_totals(rows: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    totals = {name: 0.0 for name in GROUP_ORDER}
+    totals = {name: 0.0 for name in GROUP_ORDER[:4]}
     for row in rows:
         group = str(row.get("group") or "")
-        if group in totals:
-            totals[group] += _float(row.get("contribution"))
-    return [{"group": name, "contribution": totals[name]} for name in GROUP_ORDER]
+        if group in GROUP_ORDER:
+            totals[group] = totals.get(group, 0.) + _float(row.get("contribution"))
+    return [{"group": name, "contribution": totals[name]} for name in GROUP_ORDER if name in totals]
 
 
 def group_of(factor: str) -> str:
@@ -182,7 +191,9 @@ def group_of(factor: str) -> str:
         return GROUP_STYLE
     if key == "comovement":
         return GROUP_MARKET
-    if key in {"Specific", "Residual", "specific", "residual"}:
+    if key in ("Uncovered", "Residual"):
+        return FACTOR_LABELS[key]
+    if key == "Specific":
         return GROUP_SPECIFIC
     if key.startswith(_INDUSTRY_PREFIX) or is_industry_col(factor) or factor.startswith(_INDUSTRY_PREFIX):
         return GROUP_INDUSTRY
@@ -223,14 +234,16 @@ def _build(
     *,
     benchmark_weights: Optional[Mapping[str, Mapping[str, float]]],
     db_path: Optional[str],
+    model_close: Optional[pd.DataFrame] = None,
 ) -> Optional[dict]:
     start, end = dates[0], dates[-1]
     loader = FactorPanelLoader()
     raw = loader.load_many(RAW_STYLE_NAMES, start_date=start, end_date=end)
     if SIZE_NAME not in raw or raw[SIZE_NAME] is None or raw[SIZE_NAME].empty:
         return None
-    market = MarketPanelLoader(db_path)
-    close = market.load_field("close", start_date=start, end_date=end, adjust="none")
+    close = model_close
+    if close is None:
+        close = MarketPanelLoader(db_path).load_field("close", start_date=start, end_date=end, adjust="hfq")
     if close is None or close.empty:
         return None
     close = _normalize_panel(close)
@@ -265,190 +278,77 @@ def _build(
         mask,
         industry_codes=codes,
         industry_labels=labels,
+        compact=True,
     )
-    period_dates = list(dates[1:])
-    lagged = _lag_exposures(exposures, dates)
-    if lagged is None:
-        return None
-    close_on_dates = close.reindex(index=list(dates))
-    returns = close_on_dates.pct_change().reindex(index=period_dates, columns=close.columns)
-    lagged_mask = _lag_frame(mask.astype(float), dates).fillna(0) > 0
-    lagged_mask = lagged_mask.reindex(index=period_dates, columns=close.columns).fillna(False)
-    lagged_mask = lagged_mask & returns.notna()
-    # 期初 X 对应当日 close-to-close，与持仓盯市同一段收益。
-    factor_ret = StyleReturnEngine().estimate(
-        returns, lagged, mask=lagged_mask
-    )
-    if factor_ret.empty:
-        return None
+    del raw, raw_styles, codes
+    # T-1 的暴露和市值只配对 T-1 到 T 的收益。停牌缺价不向前填充。
+    aligned = exposures.align(pd.Index(dates), close.columns)
+    prices = close.reindex(index=list(dates)).to_numpy(dtype=float)
+    portfolio = ledger.beginning_weights(dates, start_positions, close_map, cash_by_date)
+    return _attribute_positions(aligned, dates, prices, close.columns, portfolio, benchmark_weights)
 
-    port_w = ledger.beginning_weights(dates, start_positions, close_map, cash_by_date)
-    bench_w: Dict[str, Dict[str, float]] = {}
-    prev = {dates[i]: dates[i - 1] for i in range(1, len(dates))}
-    if benchmark_weights:
-        for day in period_dates:
-            src = prev.get(day)
-            bench_w[day] = dict(
-                benchmark_weights.get(src) or benchmark_weights.get(day) or {}
-            )
 
-    names = _factor_names(lagged, factor_ret)
-    wp = _weight_matrix(port_w, period_dates, close.columns)
-    wb = _weight_matrix(bench_w, period_dates, close.columns)
-    x_stack, x_names = _design(lagged, period_dates, close.columns, names)
-
-    exposures_rows: List[dict] = []
-    factor_return_rows: List[dict] = []
-    f_mat = factor_ret.reindex(index=period_dates, columns=x_names).to_numpy(dtype=np.float64)
-    r_mat = returns.reindex(index=period_dates, columns=close.columns).to_numpy(dtype=np.float64)
-    wp_n = wp.to_numpy(dtype=np.float64)
-    wb_n = wb.to_numpy(dtype=np.float64)
-
-    for k, name in enumerate(x_names):
-        xk = x_stack[:, :, k]
-        finite = np.isfinite(xk)
-        x_filled = np.where(finite, xk, 0.0)
-        port_exp = (wp_n * x_filled).sum(axis=1)
-        bench_exp = (wb_n * x_filled).sum(axis=1)
-        f_k = f_mat[:, k]
-        published = _publish_name(name, lagged)
-        for i, day in enumerate(period_dates):
-            fr = f_k[i]
-            if not np.isfinite(fr):
-                fr = 0.0
-            exposures_rows.append(
-                {
-                    "period": day,
-                    "factor": published,
-                    "portfolio_exposure": float(port_exp[i]),
-                    "benchmark_exposure": float(bench_exp[i]),
-                    "active_exposure": float(port_exp[i] - bench_exp[i]),
-                }
-            )
-            factor_return_rows.append(
-                {
-                    "period": day,
-                    "factor": published,
-                    "factor_return": float(fr),
-                }
-            )
-
-    fitted = np.zeros(r_mat.shape, dtype=np.float64)
-    for k in range(len(x_names)):
-        xk = x_stack[:, :, k]
-        fk = f_mat[:, k][:, None]
-        fitted += np.where(np.isfinite(xk) & np.isfinite(fk), xk * fk, 0.0)
-    valid_x = np.isfinite(x_stack).all(axis=2) if x_stack.size else np.zeros(r_mat.shape, dtype=bool)
-    valid_f = np.isfinite(f_mat).all(axis=1)[:, None] if f_mat.size else False
-    resid = np.where(np.isfinite(r_mat) & valid_x & valid_f, r_mat - fitted, np.nan)
-    specific_rows = []
-    active_w = wp_n - wb_n
-    spec = np.nansum(np.where(np.isfinite(resid), active_w * resid, 0.0), axis=1)
-    for i, day in enumerate(period_dates):
-        specific_rows.append(
-            {
-                "period": day,
-                "specific_contribution": float(spec[i]) if np.isfinite(spec[i]) else 0.0,
-            }
-        )
-
-    if not exposures_rows or not factor_return_rows:
-        return None
-    return {
-        "exposures": exposures_rows,
-        "factor_returns": factor_return_rows,
-        "specific_returns": specific_rows,
-    }
+def _attribute_positions(model, dates, prices, symbols, portfolio, benchmark):
+    names = [_publish_name(k, model) for k in ("intercept", *model.names)]
+    symbol_idx = {s: i for i, s in enumerate(symbols)}
+    engine = StyleReturnEngine()
+    cap = model.weights.to_numpy() if model.weights is not None else None
+    payload = {key: [] for key in ("exposures", "factor_returns", "specific_returns",
+                                    "uncovered_returns", "coverage")}
+    for t, (design, day) in enumerate(zip(model.designs(), dates[1:])):
+        prev = dates[t]
+        r = np.divide(prices[t + 1], prices[t], out=np.full(len(symbols), np.nan),
+                      where=prices[t] > 0) - 1
+        fit = engine.fit_day(design, r, None if cap is None else cap[t])
+        port = portfolio.get(day, {})
+        bench = (benchmark or {}).get(prev, {})
+        missing = benchmark is not None and not bench
+        weights = np.zeros((len(symbols), 2))
+        for j, side in enumerate((port, bench)):
+            for sym, value in side.items():
+                if sym in symbol_idx:
+                    weights[symbol_idx[sym], j] = value
+        covered = design.valid_rows() & np.isfinite(r) & fit.valid
+        gross = np.array([sum(map(abs, side.values())) for side in (port, bench)])
+        ratio = np.divide(np.abs(weights[covered]).sum(0), gross,
+                          out=np.ones(2), where=gross > 0)
+        payload["coverage"].append({
+            "period": day, "portfolio_coverage": float(ratio[0]),
+            "benchmark_coverage": 0. if missing else float(ratio[1]),
+            "benchmark_missing": missing, "model_count": fit.count,
+            "model_rank": fit.rank, "model_columns": fit.columns,
+        })
+        if missing:
+            # No valid active portfolio for this period. Reconcile via the ledger.
+            continue
+        uncovered = ~covered & np.isfinite(r)
+        diff = weights[:, 0] - weights[:, 1]
+        payload["uncovered_returns"].append({
+            "period": day, "contribution": float(diff[uncovered] @ r[uncovered]),
+        })
+        if not fit.valid or not covered.any():
+            continue
+        parts = decompose(design.take(covered), r[covered], weights[covered], fit.coefficients)
+        for k, name in enumerate(names):
+            port_exp, bench_exp = parts.exposure[k]
+            payload["exposures"].append({
+                "period": day, "factor": name, "portfolio_exposure": float(port_exp),
+                "benchmark_exposure": float(bench_exp), "active_exposure": float(port_exp - bench_exp),
+            })
+            payload["factor_returns"].append({
+                "period": day, "factor": name, "factor_return": float(fit.coefficients[k]),
+            })
+        payload["specific_returns"].append({
+            "period": day, "specific_contribution": float(parts.specific[0] - parts.specific[1]),
+        })
+    return payload
 
 
 def _normalize_panel(frame: pd.DataFrame) -> pd.DataFrame:
-    out = frame.copy()
+    out = frame.copy(deep=False)
     out.index = pd.to_datetime(out.index).strftime("%Y-%m-%d")
     out.columns = [str(c) for c in out.columns]
     return out
-
-
-def _lag_frame(frame: pd.DataFrame, dates: Sequence[str]) -> pd.DataFrame:
-    """把 T-1 行对齐到归因日 T。"""
-    period_dates = list(dates[1:])
-    prev = {dates[i]: dates[i - 1] for i in range(1, len(dates))}
-    work = _normalize_panel(frame)
-    rows = []
-    for day in period_dates:
-        src = prev[day]
-        if src in work.index:
-            rows.append(work.loc[src])
-        else:
-            rows.append(pd.Series(np.nan, index=work.columns))
-    return pd.DataFrame(rows, index=period_dates, columns=work.columns)
-
-
-def _lag_exposures(exposures: ExposureMatrix, dates: Sequence[str]) -> Optional[ExposureMatrix]:
-    """把 T-1 的 X 对齐到归因日 T：因子解释的是昨收到今收。"""
-    if len(dates) < 2:
-        return None
-    panels = {name: _lag_frame(panel, dates) for name, panel in exposures.panels.items()}
-    weight_frame = _lag_frame(exposures.weights, dates) if exposures.weights is not None else None
-    return ExposureMatrix(
-        panels=panels,
-        names=exposures.names,
-        weighted=exposures.weighted,
-        winsor_p=exposures.winsor_p,
-        weights=weight_frame,
-        industry_names=exposures.industry_names,
-        industry_labels=dict(exposures.industry_labels),
-        industry_ref=exposures.industry_ref,
-    )
-
-
-def _factor_names(exposures: ExposureMatrix, factor_ret: pd.DataFrame) -> List[str]:
-    names: List[str] = []
-    if "intercept" in factor_ret.columns:
-        names.append("intercept")
-    for name in exposures.names:
-        if name in exposures.panels:
-            names.append(name)
-    return names
-
-
-def _design(
-    exposures: ExposureMatrix,
-    dates: Sequence[str],
-    symbols: pd.Index,
-    names: Sequence[str],
-) -> Tuple[np.ndarray, List[str]]:
-    cols = pd.Index([str(c) for c in symbols])
-    idx = pd.Index(list(dates))
-    stacked = []
-    used: List[str] = []
-    for name in names:
-        if name == "intercept":
-            stacked.append(np.ones((len(idx), len(cols)), dtype=np.float64))
-            used.append("intercept")
-            continue
-        panel = exposures.panels.get(name)
-        if panel is None:
-            continue
-        arr = panel.reindex(index=idx, columns=cols).to_numpy(dtype=np.float64)
-        stacked.append(arr)
-        used.append(name)
-    if not stacked:
-        return np.zeros((len(idx), len(cols), 0)), []
-    return np.stack(stacked, axis=2), used
-
-
-def _weight_matrix(
-    weights: Mapping[str, Mapping[str, float]],
-    dates: Sequence[str],
-    symbols: pd.Index,
-) -> pd.DataFrame:
-    cols = [str(c) for c in symbols]
-    rows = []
-    for day in dates:
-        series = pd.Series(weights.get(day) or {}, dtype=float)
-        rows.append(series)
-    frame = pd.DataFrame(rows, index=list(dates))
-    return frame.reindex(columns=cols).fillna(0.0)
 
 
 def _publish_name(name: str, exposures: ExposureMatrix) -> str:

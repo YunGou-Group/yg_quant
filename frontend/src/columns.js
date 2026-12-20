@@ -1,3 +1,5 @@
+import { COLUMN_HINTS } from "./factorShape.js";
+
 export const SUMMARY_LABELS = {
   factor_name: "因子",
   rank_ic_mean: "RankIC",
@@ -9,6 +11,10 @@ export const SUMMARY_LABELS = {
   ic_ir: "Pearson ICIR",
   coverage_rate_mean: "覆盖率",
   quantile_spread_mean: "分层价差",
+  mono_score: "秩单调性",
+  shape_days: "形态有效日",
+  long_contribution: "高分组贡献",
+  directional_long_contribution: "多头贡献",
   long_short_term_consistency_mean: "长短窗一致性",
   weighted_pnl_mean: "加权 PnL",
   rolling_ic_mean: "滚动 IC",
@@ -25,6 +31,10 @@ export const FILTER_COLUMNS = [
   "ic_mean",
   "coverage_rate_mean",
   "quantile_spread_mean",
+  "mono_score",
+  "directional_long_contribution",
+  "long_contribution",
+  "shape_days",
   "long_short_term_consistency_mean",
   "weighted_pnl_mean",
   "rolling_ic_mean",
@@ -33,6 +43,10 @@ export const FILTER_COLUMNS = [
 
 export function colLabel(key) {
   return SUMMARY_LABELS[key] || key;
+}
+
+export function colTitle(key) {
+  return COLUMN_HINTS[key] || "";
 }
 
 export function familyOf(name) {

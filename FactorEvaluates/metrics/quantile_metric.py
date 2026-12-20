@@ -9,6 +9,12 @@ from typing import Any, Dict, Mapping, Sequence
 import numpy as np
 import pandas as pd
 
+from trading_costs import (
+    BUY_RATE as DEFAULT_BUY_RATE,
+    ROUND_TRIP_BPS as DEFAULT_ROUND_TRIP_BPS,
+    SELL_RATE as DEFAULT_SELL_RATE,
+)
+
 from ..base_metric import BaseMetric
 from ..context import BatchEvalContext, EvalContext
 from ..field_doc import FieldDoc
@@ -140,6 +146,8 @@ class QuantileMetric(BaseMetric):
             label_rows.append(labels_s)
         ctx.intermediates["quantile_labels"] = pd.DataFrame(label_rows, index=factor.index)
 
+        # 分层形态使用未裁剪的组均值，避免再次排序和分组。
+        ctx.intermediates["quantile_gross"] = (n_quantiles, min_per_bin, daily)
         complete = daily.dropna(how="any")
         horizon_ret = complete.clip(lower=-0.999, upper=10.0)
         daily = daily.clip(lower=-0.999, upper=10.0)
@@ -436,11 +444,6 @@ class QuantileFactorMeanMetric(BaseMetric):
             daily, primary=f"quantile_factor_mean_Q{n_q}", extra_scalars={"horizon": ctx.horizon}
         )
 
-
-# A 股默认完整买卖约 11.2bp；首日只收买入约 3.1bp
-DEFAULT_ROUND_TRIP_BPS = 11.2
-DEFAULT_BUY_RATE = 0.00031
-DEFAULT_SELL_RATE = 0.00081
 
 COST_BPS_PARAM = ParamSpec(
     name="transaction_cost_bps",

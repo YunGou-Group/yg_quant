@@ -4,7 +4,7 @@ import { useRouter, RouterLink } from "vue-router";
 import ChartPanel from "../components/charts/ChartPanel.vue";
 import FactorLibraryCorr from "../components/FactorLibraryCorr.vue";
 import { fetchFactorTable, fetchLibrary } from "../api.js";
-import { colLabel } from "../columns.js";
+import { colLabel, colTitle } from "../columns.js";
 import { fmt } from "../format.js";
 import { useRunWorkspace } from "../runWorkspace.js";
 
@@ -29,6 +29,9 @@ const previewCols = computed(() => {
     "ic_mean",
     "coverage_rate_mean",
     "quantile_spread_mean",
+    "mono_score",
+    "directional_long_contribution",
+    "shape_days",
     "long_short_term_consistency_mean",
   ];
   const have = new Set(columns.value);
@@ -173,7 +176,7 @@ watch(runId, load);
       <table>
         <thead>
           <tr>
-            <th v-for="col in previewCols" :key="col" @click="toggleSort(col)">
+            <th v-for="col in previewCols" :key="col" :title="colTitle(col)" @click="toggleSort(col)">
               {{ colLabel(col) }}
               <span v-if="sortKey === col">{{ sortDir > 0 ? "↑" : "↓" }}</span>
             </th>

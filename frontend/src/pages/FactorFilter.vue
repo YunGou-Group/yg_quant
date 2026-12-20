@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { fetchFactorTable, previewSelect } from "../api.js";
-import { FILTER_COLUMNS, colLabel } from "../columns.js";
+import { FILTER_COLUMNS, colLabel, colTitle } from "../columns.js";
 import { fmt } from "../format.js";
 import { useRunWorkspace } from "../runWorkspace.js";
 
@@ -16,6 +16,8 @@ const rankBy = ref("rank_ic_ir");
 const rules = ref([]);
 const result = ref(null);
 const error = ref("");
+
+const shapeHint = computed(() => colTitle(metric.value));
 
 const filterCols = computed(() => {
   const have = new Set(columns.value);
@@ -33,6 +35,9 @@ const resultCols = computed(() => {
     "rank_ic_20_ir",
     "coverage_rate_mean",
     "quantile_spread_mean",
+    "mono_score",
+    "directional_long_contribution",
+    "shape_days",
   ];
   const sample = result.value?.items?.[0];
   if (!sample) return preferred.slice(0, 2);
@@ -108,6 +113,7 @@ watch(runId, loadColumns);
       </label>
       <button class="primary" @click="run">预览</button>
     </div>
+    <p v-if="shapeHint" class="meta shape-hint">{{ shapeHint }}</p>
     <div class="rules">
       <span v-for="(rule, i) in rules" :key="i" class="pill">
         {{ colLabel(rule.metric) }} {{ rule.op }} {{ rule.value }}
@@ -120,7 +126,7 @@ watch(runId, loadColumns);
       <table>
         <thead>
           <tr>
-            <th v-for="col in resultCols" :key="col">{{ colLabel(col) }}</th>
+            <th v-for="col in resultCols" :key="col" :title="colTitle(col)">{{ colLabel(col) }}</th>
           </tr>
         </thead>
         <tbody>
@@ -135,6 +141,7 @@ watch(runId, loadColumns);
 
 <style scoped>
 .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
+.shape-hint { max-width: 720px; line-height: 1.4; }
 .rules { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0; }
 .pill { background: var(--panel); border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px; }
 table { width: 100%; border-collapse: collapse; }

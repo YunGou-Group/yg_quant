@@ -39,6 +39,7 @@ from yg_quant_repo import (
 ensure_repo_root()
 
 from DailyUpdates.factor_updates.base_factor import BaseFactor
+from DailyUpdates.factor_updates.cache import clear_factor_caches
 from DailyUpdates.storage import BinStorage, SQLiteStorage
 from DataStore import MarketProjectionReader
 
@@ -54,6 +55,22 @@ def _parse_date(value: Optional[str]) -> Optional[str]:
 
 def _env_flag(name: str) -> bool:
     return (os.getenv(name) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _memory_stats() -> str:
+    """可选诊断。Windows 另记录进程生命周期的工作集峰值。"""
+    try:
+        import psutil
+    except ImportError:
+        return ""
+    try:
+        info = psutil.Process().memory_info()
+    except (OSError, psutil.Error):
+        return ""
+    stats = f" rss={info.rss / 2**20:.0f}MiB"
+    if hasattr(info, "peak_wset"):
+        stats += f" peak_rss={info.peak_wset / 2**20:.0f}MiB"
+    return stats
 
 
 class FactorUpdater:
@@ -366,14 +383,9 @@ class FactorUpdater:
             fields=fields,
             start_date=start_date,
             end_date=end_date,
-            ordered=False,
+            ordered=True,
             adjust=adjust,
         )
-        if not data.empty:
-            data["trade_date"] = pd.to_datetime(data["trade_date"]).dt.strftime(
-                "%Y-%m-%d"
-            )
-            data = data.sort_values(["ts_code", "trade_date"])
         self.logger.info(
             "行情加载完成: rows=%s symbols=%s elapsed=%.1fs",
             len(data),
@@ -383,7 +395,8 @@ class FactorUpdater:
         return data
 
     def _calculate_factor(
-        self, factor: BaseFactor, market_data: pd.DataFrame, end_date: Optional[str]
+        self, factor: BaseFactor, market_data: pd.DataFrame, end_date: Optional[str],
+        *, allow_panel: bool = False,
     ) -> Dict:
         name = factor.get_name()
         start = self._factor_output_start(name, end_date)
@@ -398,18 +411,27 @@ class FactorUpdater:
                 }
 
         started = time.time()
-        result = factor.calculate(
-            self._market_for_factor(market_data, factor, start, end_date),
-            start_date=start,
-        )
-        if end_date and not result.empty:
-            keep = pd.to_datetime(result["trade_date"]) <= pd.Timestamp(end_date)
-            result = result.loc[keep]
+        market = self._market_for_factor(market_data, factor, start, end_date)
+        panel = allow_panel and replace and callable(getattr(factor, "calculate_panel", None))
+        result = factor.calculate_panel(market) if panel else factor.calculate(market, start_date=start)
         if not isinstance(result, pd.DataFrame):
             raise TypeError(f"{name}.calculate 必须返回 DataFrame，实际为 {type(result)}")
+        if panel and not result.empty:
+            dates = pd.to_datetime(result.index)
+            keep = dates <= pd.Timestamp(end_date)
+            if start:
+                keep &= dates >= pd.Timestamp(start)
+            if not keep.all():
+                result = result.loc[keep]
+        elif end_date and not result.empty:
+            keep = pd.to_datetime(result["trade_date"]) <= pd.Timestamp(end_date)
+            if not keep.all():
+                result = result.loc[keep]
         return {
             "factor_name": name,
             "result": result,
+            "panel": panel,
+            "processed_through": getattr(self, "_market_end", None),
             "replace": replace,
             "started": started,
             "calc_s": time.time() - started,
@@ -423,26 +445,29 @@ class FactorUpdater:
         result = payload["result"]
         replace = bool(payload["replace"])
         started = float(payload["started"])
+        panel = payload.get("panel", False)
+        mode = "REPLACE" if replace else "APPEND"
         self.logger.info(
-            "写入因子 %s: rows=%s mode=%s",
-            name,
-            len(result),
-            "REPLACE" if replace else "APPEND",
+            "写入因子 %s: shape=%s mode=%s", name, result.shape, "PANEL" if panel else mode
         )
         write_started = time.time()
-        rows = self.factor_storage.upsert_factor_data(
-            name,
-            result,
-            replace=replace,
-            price_adjust=self._price_adjust(),
-            align_axis=align_axis,
-        )
+        if panel:
+            rows = self.factor_storage.write_factor_panel(
+                name, result, price_adjust=self._price_adjust(),
+                processed_through=payload["processed_through"],
+            )
+        else:
+            rows = self.factor_storage.upsert_factor_data(
+                name, result, replace=replace, price_adjust=self._price_adjust(),
+                align_axis=align_axis, processed_through=payload.get("processed_through"),
+            )
         self.logger.info(
-            "因子 %s 写入完成: rows=%s calc=%.1fs write=%.1fs",
+            "因子 %s 写入完成: rows=%s calc=%.1fs write=%.1fs%s",
             name,
             rows,
             payload.get("calc_s", write_started - started),
             time.time() - write_started,
+            _memory_stats() if replace else "",
         )
         del result
         payload["result"] = None
@@ -461,7 +486,7 @@ class FactorUpdater:
         align_axis: bool = True,
     ) -> Dict:
         return self._persist_factor(
-            self._calculate_factor(factor, market_data, end_date),
+            self._calculate_factor(factor, market_data, end_date, allow_panel=not align_axis),
             align_axis=align_axis,
         )
 
@@ -479,18 +504,20 @@ class FactorUpdater:
         if market_data.empty:
             return
         frame = market_data.loc[:, ["ts_code", "trade_date"]]
-        if dated:
+        if dated and len(dated) == len(starts):
             frame = frame.loc[frame["trade_date"] >= min(dated)]
-        if end_date:
+        if end_date and end_date < self._market_end:
             frame = frame.loc[
                 frame["trade_date"] <= pd.Timestamp(end_date).strftime("%Y-%m-%d")
             ]
         if frame.empty:
             return
-        self.factor_storage.ensure_instruments(frame)
+        # 行情投影日期已经是 ISO 格式。每只股票仅需首次出现日。
+        first = frame.groupby("ts_code", sort=False, as_index=False)["trade_date"].min()
+        self.factor_storage.ensure_instruments(first)
         self.logger.info(
             "已预对齐 instruments: symbols=%s dates=%s..%s",
-            frame["ts_code"].nunique(),
+            len(first),
             frame["trade_date"].min(),
             frame["trade_date"].max(),
         )
@@ -553,6 +580,8 @@ class FactorUpdater:
             self.logger.error("SQLite 中没有可用于因子计算的行情数据")
             return []
 
+        self._market_end = _parse_date(str(market_data["trade_date"].max()))
+        end_date = min(end_date, self._market_end)
         waves = self._dependency_waves(selected)
         if len(waves) > 1:
             self.logger.info(
@@ -564,12 +593,17 @@ class FactorUpdater:
                 ),
             )
         results: List[Dict] = []
-        try:
-            for wave in waves:
+        for wave in waves:
+            try:
                 self._run_factor_batch(wave, market_data, end_date, results)
-        finally:
-            self._market_windows.clear()
+            finally:
+                self._release_batch()
         return results
+
+    def _release_batch(self) -> None:
+        clear_factor_caches()
+        self._market_windows.clear()
+        self.factor_storage.clear_packing_cache()
 
     def _run_factor_batch(
         self,
@@ -594,13 +628,19 @@ class FactorUpdater:
                 "全量重建因子 %s 个：串行计算，每因子写完即释放",
                 len(full_rebuild),
             )
-            for factor in tqdm(full_rebuild, desc="全量重建因子"):
+            for i, factor in enumerate(tqdm(full_rebuild, desc="全量重建因子")):
                 results.append(
                     self._update_factor(
                         factor, market_data, end_date, align_axis=False
                     )
                 )
-                gc.collect()
+                following = full_rebuild[i + 1] if i + 1 < len(full_rebuild) else None
+                if following is not None and factor.cache_group != following.cache_group:
+                    clear_factor_caches()
+                    self._market_windows.clear()
+                    gc.collect()
+            if incremental:
+                self._release_batch()
 
         # 日频增量：计算并行吃 CPU，写入单独排队，避免 6×32 路同时 open 5500 个 bin
         if incremental:

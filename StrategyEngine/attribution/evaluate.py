@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 import pandas as pd
 
 from DailyUpdates.storage import SQLiteStorage
-from FactorEvaluates.industry_panel import load_l1_code_panel
+from RiskModel.industry import load_l1_code_panel
 from DataStore import HS300_SYMBOL, MarketPanelLoader, MarketProjectionReader
 from yg_quant_repo import default_db_path, default_market_projection_dir
 from StrategyEngine.live.codes import to_qmt_code
@@ -21,6 +21,7 @@ from StrategyEngine.run import _SAFE_STEM, _snapshot_path
 
 from . import ledger
 from .engine import run_attribution
+from .report_store import attribution_path, cached_view, current_path, is_current_report, save_report
 from .factors import build_factor_payload, factor_group_totals, summarize_factor_rows
 from .linking import link_brinson_effects
 from .tree import returns_tree
@@ -37,6 +38,8 @@ def attribute_snapshot(
     snap_path = resolve_snapshot(run)
     snapshot = json.loads(snap_path.read_text(encoding="utf-8"))
     snapshot.setdefault("id", snap_path.stem)
+    if snapshot.get("result_mode") == "metrics":
+        raise ValueError("仅指标快照没有持仓与成交，无法归因")
     equity_path, trades_path = _run_files(snapshot, snap_path)
     if not equity_path.is_file():
         raise FileNotFoundError(f"找不到净值文件 {equity_path}")
@@ -56,7 +59,17 @@ def attribute_snapshot(
         for row in equity.itertuples(index=False)
         if pd.notna(row.cash)
     }
-    positions = ledger.positions_by_date(dates, trades)
+    recorded, income, exit_fees = {}, {}, {}
+    events = None
+    if snapshot.get("schema_version", 1) >= 2:
+        def table(key):
+            path = Path(snapshot["files"][key])
+            return pd.read_parquet(path if path.is_file() else snap_path.with_name(path.name))
+        events = table("events")
+        positions, recorded, income = ledger.snapshot_book(equity, table("positions"), events, initial)
+        exit_fees = {(e.date, e.symbol): e.fee for e in events.itertuples() if e.event == "delist"}
+    else:
+        positions = ledger.positions_by_date(dates, trades)
     start_positions = ledger.previous_positions(dates, positions)
 
     symbols = sorted(
@@ -64,7 +77,11 @@ def attribute_snapshot(
         | {sym for held in positions.values() for sym in held}
     )
     storage = SQLiteStorage(str(db_path or default_db_path()))
-    close_map, _open_map = _load_prices(storage, symbols, dates, adjust="none")
+    # Each v2 event records its closing mark, including sales and forced exits.
+    if events is not None:
+        close_map = recorded
+    else:
+        close_map, _ = _load_prices(storage, symbols, dates, adjust="none")
     bench_symbol = _benchmark_symbol(snapshot, params)
     bench_close = {}
     if bench_symbol:
@@ -84,10 +101,17 @@ def attribute_snapshot(
         "portfolio_name": snapshot.get("tag") or snapshot.get("id") or snap_path.stem,
         "returns": returns,
         "trades": ledger.trade_rows(trades, close_map),
-        "holdings": ledger.holding_rows(dates, start_positions, close_map),
+        "holdings": ledger.holding_rows(dates, start_positions, close_map, income, exit_fees),
     }
 
     bench_w = _constituent_weights(storage, dates, bench_symbol) if bench_symbol else None
+    # Use the same total-return prices for benchmark constituents and the
+    # style model. The portfolio itself is valued by the event ledger.
+    model_close = None
+    if bench_w:
+        model_close = MarketPanelLoader(str(db_path or default_db_path())).load_field(
+            "close", start_date=dates[0], end_date=dates[-1], adjust="hfq"
+        )
     industry_payload, industry_note = _industry_payload(
         storage,
         dates,
@@ -96,6 +120,8 @@ def attribute_snapshot(
         cash_by_date,
         symbols,
         bench_w,
+        income=income,
+        model_close=model_close,
     )
     factor_payload, factor_note = build_factor_payload(
         storage,
@@ -103,12 +129,15 @@ def attribute_snapshot(
         start_positions,
         close_map,
         cash_by_date,
-        benchmark_weights=bench_w,
+        benchmark_weights=(bench_w or {}) if bench_symbol else None,
+        model_close=model_close,
         db_path=str(db_path or default_db_path()),
     )
     payload["stock"] = {"industry": industry_payload, "factor": factor_payload}
 
     result = run_attribution(payload)
+    if events is not None:
+        ledger.reconcile_pnl(equity, result["pnl"], initial, events.fee.sum())
     dest = Path(out) if out else attribution_path(snap_path)
     report = {
         "created_at": datetime.now().astimezone().isoformat(),
@@ -119,41 +148,24 @@ def attribute_snapshot(
         "allocator": snapshot.get("allocator"),
         "valuation": "close",
         "price_adjust": "none",
+        "factor_coverage": factor_payload.get("coverage", []),
         "benchmark": bench_symbol,
         "notes": [
-            "盯市与成交同为未复权价；净值按收盘还原，与回测开盘净值不同；交易收益用成交开盘价相对当日收盘。",
+            ("按每日收盘持仓、现金及事件对账，公司行为计入持仓收益。" if recorded
+             else "旧快照仅按成交重建，缺少送转事件，可能无法对账。"),
             industry_note,
             factor_note,
         ],
         "summary": _brief(result),
         "attribution": result,
     }
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    save_report(dest, report, web_view)
     return report
-
-
-def attribution_path(snap_path: Path) -> Path:
-    return Path(snap_path).with_name(f"{Path(snap_path).stem}_attribution.json")
-
-
-def is_current_report(data: Any) -> bool:
-    if not isinstance(data, Mapping):
-        return False
-    attr = data.get("attribution")
-    sections = attr.get("sections") if isinstance(attr, Mapping) else None
-    if not isinstance(sections, Mapping):
-        return False
-    return isinstance(sections.get("factor"), Mapping) and isinstance(
-        sections.get("industry"), Mapping
-    )
 
 
 def load_attribution_report(run: str) -> Dict[str, Any]:
     snap_path = resolve_snapshot(run)
-    path = attribution_path(snap_path)
-    if not path.is_file():
-        raise FileNotFoundError(f"回测 {snap_path.stem} 还没有归因结果")
+    path = current_path(snap_path)
     data = json.loads(path.read_text(encoding="utf-8"))
     if not is_current_report(data):
         raise ValueError(f"回测 {snap_path.stem} 的归因缺少风格分解，请重新计算")
@@ -166,7 +178,8 @@ def attribute_for_web(run: str, *, db_path: Optional[str] = None) -> Dict[str, A
 
 
 def load_attribution_view(run: str) -> Dict[str, Any]:
-    return web_view(load_attribution_report(run))
+    cached = cached_view(current_path(resolve_snapshot(run)))
+    return cached if cached is not None else web_view(load_attribution_report(run))
 
 
 def web_view(report: Mapping[str, Any]) -> Dict[str, Any]:
@@ -236,6 +249,7 @@ def web_view(report: Mapping[str, Any]) -> Dict[str, Any]:
             "method": factor.get("method"),
             "note": factor.get("note"),
             "groups": factor_groups,
+            "coverage": report.get("factor_coverage", []),
             "rows": factor_rows,
         },
         "warnings": warnings,
@@ -358,10 +372,14 @@ def _run_files(snapshot: Mapping[str, Any], snap_path: Path) -> tuple[Path, Path
         if files.get("trades")
         else snap_path.with_name(f"{snap_path.stem}_trades.csv")
     )
+    if not equity.is_file() and snap_path.with_name(equity.name).is_file():
+        equity = snap_path.with_name(equity.name)
     if not equity.is_file():
         alt = snap_path.with_suffix(".csv")
         if alt.is_file():
             equity = alt
+    if not trades.is_file() and snap_path.with_name(trades.name).is_file():
+        trades = snap_path.with_name(trades.name)
     if not trades.is_file():
         alt = snap_path.with_name(f"{snap_path.stem}_trades.csv")
         if alt.is_file():
@@ -370,6 +388,8 @@ def _run_files(snapshot: Mapping[str, Any], snap_path: Path) -> tuple[Path, Path
 
 
 def _benchmark_symbol(snapshot: Mapping[str, Any], params: Mapping[str, Any]) -> Optional[str]:
+    if snapshot.get("schema_version", 1) >= 2 and not snapshot.get("benchmark"):
+        return None
     for key in ("benchmark",):
         raw = snapshot.get(key)
         if raw:
@@ -403,14 +423,14 @@ def _load_prices(
     frame = MarketProjectionReader(
         str(projection_dir), sidecar_storage=storage, strict=True
     ).read_market_data(
-        fields=["open", "close"],
+        fields=["close"],
         start_date=start.replace("-", ""),
         end_date=end.replace("-", ""),
         symbols=list(symbols),
         ordered=False,
         adjust=adjust,
     )
-    return ledger.pivot_prices(frame, "close"), ledger.pivot_prices(frame, "open")
+    return ledger.pivot_prices(frame, "close"), {}
 
 
 def _industry_payload(
@@ -421,10 +441,19 @@ def _industry_payload(
     cash_by_date: Mapping[str, float],
     symbols: Sequence[str],
     benchmark_weights: Optional[Dict[str, Dict[str, float]]],
+    income=None,
+    model_close=None,
 ) -> tuple[dict, str]:
     held = sorted({sym for qty in start_positions.values() for sym in qty} | set(symbols))
     if not held:
         raise ValueError("无持仓，无法做行业归因。")
+    benchmark_returns = None
+    if benchmark_weights and model_close is not None:
+        constituents = sorted({sym for side in benchmark_weights.values() for sym in side})
+        held = sorted(set(held).union(constituents))
+        prices = model_close.copy(deep=False)
+        prices.index = pd.to_datetime(prices.index).strftime("%Y-%m-%d")
+        benchmark_returns = prices.reindex(index=dates, columns=constituents).pct_change(fill_method=None)
     try:
         panel, labels = load_l1_code_panel(
             storage, pd.Index(list(dates)), pd.Index(held)
@@ -452,6 +481,8 @@ def _industry_payload(
         cash_by_date,
         name_by_date,
         benchmark_weights=benchmark_weights,
+        benchmark_returns=benchmark_returns,
+        income=income,
     )
     if not sides["portfolio"]:
         raise ValueError("行业权重为空，无法做行业归因。")
@@ -472,23 +503,17 @@ def _constituent_weights(
         try:
             part = storage.read_index_constituents(
                 index_code=code,
+                # Include the latest snapshot on or before the initial position date.
+                include_previous=True,
                 start_date=min(dates).replace("-", ""),
                 end_date=max(dates).replace("-", ""),
             )
         except Exception:
+            _LOG.warning("读取基准权重失败 %s", code, exc_info=True)
             part = pd.DataFrame()
         if part is not None and not part.empty:
             frame = part
             break
-    if frame is None or frame.empty:
-        for code in codes:
-            try:
-                part = storage.read_index_constituents(index_code=code)
-            except Exception:
-                continue
-            if part is not None and not part.empty:
-                frame = part
-                break
     if frame is None or frame.empty:
         return None
     work = frame.copy()
@@ -502,17 +527,19 @@ def _constituent_weights(
         for day, grp in work.groupby("day", sort=True)
     }
     out: Dict[str, Dict[str, float]] = {}
-    ptr = -1
+    ptr = last_ptr = -1
     for day in dates:
         while ptr + 1 < len(rebalance_days) and rebalance_days[ptr + 1] <= day:
             ptr += 1
         if ptr < 0:
             continue
-        weights = by_day[rebalance_days[ptr]].copy()
-        total = float(weights.sum())
-        if total > 2.0:
-            weights = weights / 100.0
-        out[day] = {str(sym): float(val) for sym, val in weights.items() if float(val) > 0}
+        if day == dates[0] or not out or ptr != last_ptr:
+            weights = by_day[rebalance_days[ptr]]
+            if float(weights.sum()) > 2.0:
+                weights = weights / 100.0
+            current = {str(sym): float(val) for sym, val in weights.items() if float(val) > 0}
+            last_ptr = ptr
+        out[day] = current
     return out or None
 
 

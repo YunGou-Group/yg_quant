@@ -29,15 +29,13 @@ class ShmArray:
         return cls(shm, view, True)
 
     @classmethod
-    def create_empty(cls, shape, dtype) -> "ShmArray":
+    def create_empty(cls, shape, dtype, *, initialize=True) -> "ShmArray":
         dt = np.dtype(dtype)
         size = int(np.prod(shape) * dt.itemsize)
         shm = SharedMemory(create=True, size=max(size, 1))
         view = np.ndarray(shape, dtype=dt, buffer=shm.buf)
-        if np.issubdtype(dt, np.floating):
-            view.fill(np.nan)
-        else:
-            view.fill(0)
+        if initialize:
+            view.fill(np.nan if np.issubdtype(dt, np.floating) else 0)
         return cls(shm, view, True)
 
     @classmethod
@@ -72,6 +70,12 @@ class ShmPack:
     def __init__(self):
         self.items: Dict[str, ShmArray] = {}
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close_and_unlink()
+
     def add(self, key: str, shm: ShmArray) -> np.ndarray:
         self.items[key] = shm
         return shm.array
@@ -93,7 +97,14 @@ class ShmPack:
 
 
 def attach_pack(meta: Dict[str, Dict[str, Any]]) -> Dict[str, ShmArray]:
-    return {key: ShmArray.attach(spec) for key, spec in meta.items()}
+    items = {}
+    try:
+        for key, spec in meta.items():
+            items[key] = ShmArray.attach(spec)
+        return items
+    except BaseException:
+        close_attached(items)
+        raise
 
 
 def close_attached(items: Dict[str, ShmArray]) -> None:

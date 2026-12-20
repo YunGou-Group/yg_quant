@@ -23,6 +23,8 @@ class FillReport:
     traded_notional: float = 0.0
     nav_before: float = 0.0
     fee: float = 0.0
+    commissions: Optional[np.ndarray] = None
+    taxes: Optional[np.ndarray] = None
 
     def to_rows(self) -> List[dict]:
         qty = np.asarray(self.filled, dtype=np.float64)
@@ -31,7 +33,7 @@ class FillReport:
         reason = list(self.reason) if self.reason else [""] * n
         if len(reason) < n:
             reason = reason + [""] * (n - len(reason))
-        keep = (np.abs(qty) >= 1e-9) | (np.abs(want) >= 1e-9)
+        keep = (np.abs(qty) >= 1e-9) | (np.abs(want) >= 1e-9) | np.asarray(reason, dtype=bool)
         rows = []
         notionals = []
         for i in np.flatnonzero(keep):
@@ -49,6 +51,8 @@ class FillReport:
             px = self.price[i]
             price = float(px) if np.isfinite(px) else None
             notionals.append(abs(q) * price if price is not None else 0.0)
+            commission = float(self.commissions[i]) if self.commissions is not None else 0.0
+            tax = float(self.taxes[i]) if self.taxes is not None else 0.0
             rows.append(
                 {
                     "date": self.date,
@@ -58,9 +62,14 @@ class FillReport:
                     "filled": q,
                     "price": price,
                     "reason": why,
-                    "fee": 0.0,
+                    "fee": commission + tax,
+                    "commission": commission,
+                    "tax": tax,
                 }
             )
+        if self.commissions is not None:
+            return rows
+        # Compatibility for brokers that only supply an aggregate fee.
         total_n = float(sum(notionals))
         fee_total = float(self.fee or 0.0)
         if fee_total and total_n > 0:

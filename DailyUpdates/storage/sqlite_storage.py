@@ -803,6 +803,56 @@ class SQLiteStorage:
             ).fetchall()
         return [row["trade_date"] for row in rows]
 
+    def missing_market_dates(self, start: str, end: str) -> List[str]:
+        """用日期索引逐日查找一条有效股票日线，忽略指数和停牌占位行。"""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT c.trade_date FROM trade_calendar c
+                   WHERE c.trade_date BETWEEN ? AND ?
+                   AND NOT EXISTS (
+                       SELECT 1 FROM market_data m
+                       WHERE m.trade_date=c.trade_date AND m.symbol NOT LIKE 'index_%'
+                         AND m.close > 0
+                   ) ORDER BY c.trade_date""", (start, end)
+            )
+            return [row[0] for row in rows]
+
+    def sync_trade_calendar(self, opened: Sequence[str], closed: Sequence[str]) -> None:
+        """只撤销远端明确标为休市的日期。缺失响应不能用来推断休市。"""
+        with self._connect() as connection:
+            connection.executemany(
+                "INSERT OR IGNORE INTO trade_calendar (trade_date) VALUES (?)",
+                ((day,) for day in opened),
+            )
+            connection.executemany(
+                "DELETE FROM trade_calendar WHERE trade_date=?",
+                ((day,) for day in closed),
+            )
+
+    def repair_official_limits(self) -> int:
+        """修复旧版合并产生的后缀列，保留原始来源，用同一事务登记投影变更。"""
+        fields = ("up_limit", "down_limit")
+        existing = set(self.get_market_fields())
+        changes = {}
+        for key in fields:
+            src = key + "_stk_limit"
+            if {key, src} <= existing:
+                changes[key] = f"({src}>0 AND {key} IS NOT {src})"
+        if not changes:
+            return 0
+        assignments = ", ".join(
+            f"{key}=CASE WHEN {cond} THEN {key}_stk_limit ELSE {key} END"
+            for key, cond in changes.items()
+        )
+        where = " OR ".join(changes.values())
+        with self._connect() as connection:
+            cursor = connection.execute(
+                f"UPDATE market_data SET {assignments} WHERE symbol NOT LIKE 'index_%' AND ({where})"
+            )
+            if cursor.rowcount:
+                self._record_projection_change(connection, fields=list(changes))
+            return cursor.rowcount
+
     def upsert_trade_calendar(self, dates: Sequence[str]) -> int:
         """写入交易所开市日（含尚未拉行情的未来日），节假日以远端 trade_cal 为准。"""
         rows = []
@@ -1708,6 +1758,7 @@ class SQLiteStorage:
         symbols: Optional[Sequence[str]] = None,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
+        *, fields: Optional[Sequence[str]] = None,
     ) -> pd.DataFrame:
         clauses = []
         params: List[str] = []
@@ -1733,6 +1784,12 @@ class SQLiteStorage:
                 for name in list(FINANCIAL_KEY_COLUMNS) + list(FINANCIAL_VALUE_FIELDS)
                 if name in existing
             ]
+            if fields is not None:
+                wanted = list(dict.fromkeys(fields))
+                unknown = set(wanted).difference(select_cols)
+                if unknown or not wanted:
+                    raise ValueError(f"无效财务指标列 {sorted(unknown)}")
+                select_cols = wanted
             quoted = ", ".join(f'"{name}"' for name in select_cols)
             sql = (
                 f"SELECT {quoted} FROM financial_indicator{where} "
@@ -1916,6 +1973,7 @@ class SQLiteStorage:
         trade_date: Optional[str] = None,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
+        *, include_previous: bool = False,
     ) -> pd.DataFrame:
         clauses = []
         params: List[str] = []
@@ -1926,8 +1984,16 @@ class SQLiteStorage:
             clauses.append("trade_date = ?")
             params.append(self._date_string(trade_date))
         if start_date:
-            clauses.append("trade_date >= ?")
-            params.append(self._date_string(start_date))
+            start = self._date_string(start_date)
+            if include_previous and index_code:
+                clauses.append(
+                    "trade_date >= COALESCE((SELECT MAX(trade_date) FROM index_constituent "
+                    "WHERE index_code = ? AND trade_date <= ?), ?)"
+                )
+                params.extend([str(index_code), start, start])
+            else:
+                clauses.append("trade_date >= ?")
+                params.append(start)
         if end_date:
             clauses.append("trade_date <= ?")
             params.append(self._date_string(end_date))

@@ -25,9 +25,12 @@ from typing import Dict, List, Optional
 
 import numpy as np
 import pandas as pd
+
 from numba import njit, prange
 
+from DailyUpdates.factor_updates.cache import PanelCache, register_cleanup
 from DailyUpdates.factor_updates.day_runtime import roll
+from DailyUpdates.factor_updates.factors._shared_panel import iso_trade_dates
 
 logger = logging.getLogger("Alpha101.engine")
 
@@ -389,8 +392,8 @@ class Alphas:
         self._ind_sector = _load_industry_panel(dates, symbols, IndClass.sector)
         self._ind_industry = _load_industry_panel(dates, symbols, IndClass.industry)
         self._ind_subindustry = _load_industry_panel(dates, symbols, IndClass.subindustry)
-        self._adv_cache: Dict[int, pd.DataFrame] = {}
-        self._neut_cache: Dict[tuple, pd.DataFrame] = {}
+        self._adv_cache = PanelCache()
+        self._neut_cache = PanelCache()
         self._op_lock = threading.RLock()
 
     def _ind(self, level: str) -> pd.Series:
@@ -1105,12 +1108,12 @@ _ENGINE_CACHE: Dict[int, tuple] = {}
 
 
 def _normalize_market(data: pd.DataFrame, copy: bool = True) -> pd.DataFrame:
-    frame = data.copy() if copy else data
+    frame = data.copy(deep=False) if copy else data
     if "ts_code" not in frame.columns and "symbol" in frame.columns:
         frame = frame.rename(columns={"symbol": "ts_code"})
     if "trade_date" not in frame.columns and "date" in frame.columns:
         frame = frame.rename(columns={"date": "trade_date"})
-    frame["trade_date"] = pd.to_datetime(frame["trade_date"]).dt.strftime("%Y-%m-%d")
+    frame["trade_date"] = iso_trade_dates(frame["trade_date"])
     frame = frame.sort_values(["ts_code", "trade_date"])
 
     required = ["open", "high", "low", "close", "vol", "amount"]
@@ -1163,28 +1166,17 @@ def _slice_template(
     return work
 
 
-def _wide_to_long(
+def _aligned_panel(
     values,
     template: pd.DataFrame,
-    name: str,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
 ) -> pd.DataFrame:
-    """Align any alpha output to the close panel and stack to long format."""
+    """对齐收盘价模板，宽表和长表共用相同的缺失行情掩码。"""
     work = _slice_template(template, start_date, end_date)
     if isinstance(values, pd.DataFrame):
-        wide = values.reindex(index=work.index, columns=work.columns)
+        wide = values.reindex(index=work.index, columns=work.columns, copy=False)
     elif isinstance(values, pd.Series):
-        if isinstance(values.index, pd.MultiIndex) and values.index.nlevels >= 2:
-            stacked = values.rename(name).reset_index()
-            stacked.columns = ["trade_date", "ts_code", name]
-            if start_date:
-                start = pd.Timestamp(start_date).strftime("%Y-%m-%d")
-                stacked = stacked[stacked["trade_date"] >= start]
-            if end_date:
-                end = pd.Timestamp(end_date).strftime("%Y-%m-%d")
-                stacked = stacked[stacked["trade_date"] <= end]
-            return stacked
         # Unexpected 1-D series — leave empty rather than broadcast wrongly.
         wide = pd.DataFrame(
             np.nan, index=work.index, columns=work.columns
@@ -1204,8 +1196,23 @@ def _wide_to_long(
     if wide.dtypes.apply(lambda t: np.issubdtype(t, np.bool_)).any():
         wide = wide.astype(np.float32)
     # 没有收盘价的格子不得留下有限因子值，否则无行情证券会污染截面 rank。
-    close_ok = np.isfinite(work.to_numpy(dtype=np.float64, copy=False))
-    wide = wide.where(pd.DataFrame(close_ok, index=work.index, columns=work.columns))
+    close_ok = np.isfinite(work.to_numpy(copy=False))
+    return wide.where(pd.DataFrame(close_ok, index=work.index, columns=work.columns))
+
+
+def _wide_to_long(values, template, name, start_date=None, end_date=None):
+    if isinstance(values, pd.Series):
+        if isinstance(values.index, pd.MultiIndex) and values.index.nlevels >= 2:
+            stacked = values.rename(name).reset_index()
+            stacked.columns = ["trade_date", "ts_code", name]
+            if start_date:
+                start = pd.Timestamp(start_date).strftime("%Y-%m-%d")
+                stacked = stacked[stacked["trade_date"] >= start]
+            if end_date:
+                end = pd.Timestamp(end_date).strftime("%Y-%m-%d")
+                stacked = stacked[stacked["trade_date"] <= end]
+            return stacked
+    wide = _aligned_panel(values, template, start_date, end_date)
     stacked = wide.stack(future_stack=True).rename(name).reset_index()
     stacked.columns = ["trade_date", "ts_code", name]
     return stacked
@@ -1216,7 +1223,12 @@ def prepare_alpha_engine(data: pd.DataFrame, copy: bool = True):
 
     Alpha101 有独立的成交量/VWAP 量纲，不与价量引擎共享宽表，避免口径耦合。
     """
-    frame = _normalize_market(data, copy=copy)
+    # 只排序和转换本引擎使用的字段，避免复制整个行情库。
+    fields_needed = {"ts_code", "trade_date", "date", "symbol", "open", "high", "low",
+                     "close", "vol", "amount", "pct_chg", "total_mv"}
+    source = data.loc[:, data.columns.isin(fields_needed)] if copy else data
+    frame = _normalize_market(source, copy=copy)
+    del source
     fields = {
         "open": _to_wide(frame, "open"),
         "high": _to_wide(frame, "high"),
@@ -1255,6 +1267,7 @@ def get_prepared_engine(data: pd.DataFrame):
         return engine, template
 
 
+@register_cleanup
 def clear_prepared_engine() -> None:
     with _CACHE_LOCK:
         _ENGINE_CACHE.clear()
@@ -1280,6 +1293,14 @@ def compute_one_alpha(
     # 不落库 NaN，显著减小全量写入峰值与磁盘
     frame = frame.dropna(subset=["factor_value"])
     return frame.reset_index(drop=True)
+
+
+def extract_alpha_panel(data: pd.DataFrame, alpha_id: int) -> pd.DataFrame:
+    engine, template = get_prepared_engine(data)
+    values = getattr(engine, f"alpha{alpha_id:03d}")()
+    if isinstance(values, pd.Series) and isinstance(values.index, pd.MultiIndex):
+        return values.unstack()
+    return _aligned_panel(values, template)
 
 
 def extract_alpha(

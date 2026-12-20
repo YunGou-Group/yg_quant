@@ -25,6 +25,7 @@ from DataStore import MarketPanelLoader
 from StrategyEngine.allocators import Allocator, EqualWeight
 from StrategyEngine.context import DayContext
 from StrategyEngine.holdings import TargetHoldings
+from trading_costs import default_costs
 from StrategyEngine.strategy import Strategy, n_field, rebalance_field
 from Strategies.rebalance_schedule import RebalanceGate, RebalanceSpec, parse_rebalance, spec_from_cli
 from Strategies.wufu import (
@@ -227,12 +228,7 @@ class WufuXinChun(Strategy):
     @classmethod
     def cost_kwargs(cls, args=None) -> dict:
         del args
-        return {
-            "commission": 0.0001,
-            "stamp": 0.0,
-            "slippage": 0.00258,
-            "min_commission": 5.0,
-        }
+        return default_costs(stamp=0.0)
 
     @classmethod
     def warmup(cls, args) -> int:

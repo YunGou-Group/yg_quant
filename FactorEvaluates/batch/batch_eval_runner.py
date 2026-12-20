@@ -15,7 +15,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 import numpy as np
 
-from DataStore import FactorPanelLoader
+from DataStore import FactorPanelLoader, default_adjust
 from yg_quant_repo import default_eval_dir
 from ..metric_discoverer import MetricDiscoverer
 from .batch_result_writer import BatchResultWriter
@@ -24,6 +24,9 @@ from .daily_matrix_engine import DailyMatrixEngine
 from .factor_batch_loader import FactorBatchLoader
 from .library_metric_engine import LibraryMetricEngine
 from .shared_panel_store import SharedPanelStore
+from .resource.estimator import GiB
+from .resource.monitor import BatchMonitor, memory
+from .resource.planner import Planner, Policy
 
 ProgressFn = Callable[[str, str, float, str], None]
 
@@ -48,11 +51,15 @@ class BatchEvalRunner:
         end = request.get("end")
         universe = str(request.get("universe") or "all")
         horizon = int(request.get("horizon") or 5)
+        policy = Policy(
+            target=float(request.get("memory_target", .85)),
+            reserve=float(request.get("memory_reserve", .10)),
+            adaptive=bool(request.get("adaptive_workers", True)),
+        )
         params = dict(request.get("params") or {})
         params.setdefault("horizon", horizon)
         params.setdefault("universe", universe)
         params.setdefault("n_quantiles", int(request.get("n_quantiles") or 10))
-        params.setdefault("min_obs", 10)
         names = list(request.get("factors") or self.factor_loader.list_factors())
         names = [n for n in names if n and not str(n).startswith("style_")]
         if not names:
@@ -87,11 +94,19 @@ class BatchEvalRunner:
             planned["need_style"] = planned["need_xt"] or planned["need_style"]
         else:
             xt_full = any(m.get_name() == "attribution" for m in daily_metrics)
+        attribution = any(m.get_name() == "attribution" for m in daily_metrics)
+        # Selecting risk metrics must not change other metrics' minimum sample size.
+        params["model_min_obs"] = int(params.get("min_obs", 20))
+        params.setdefault("min_obs", 10)
+        if not attribution:
+            crossday_metrics = [m for m in crossday_metrics if m.get_name() != "attribution"]
         need_xt = planned["need_xt"]
         need_style = planned["need_style"]
         need_decay = any(m.get_name() == "ic_decay" for m in daily_metrics)
         from ..metrics.extra_ic_metrics import DECAY_HORIZONS
 
+        if not policy.fits(memory(), 0):
+            raise MemoryError("当前可用内存或提交额度已低于预留要求，尚未加载行情，请先释放内存")
         store = SharedPanelStore(
             start=start,
             end=end,
@@ -101,6 +116,8 @@ class BatchEvalRunner:
             load_style=need_style,
             load_xt=need_xt,
             xt_full=bool(xt_full),
+            style_weighting=params.get("style_weighting", "market_cap") if attribution else None,
+            model_min_obs=params["model_min_obs"],
             factor_loader=self.factor_loader,
             progress=say,
         )
@@ -113,6 +130,20 @@ class BatchEvalRunner:
             n_q=int(params["n_quantiles"]),
             x_names=list(store.x_names),
         )
+        shared = {}
+        if attribution:
+            if store.market_fits is None:
+                raise ValueError("风格归因需要 style_size 和市场回归")
+            from ..exposure_engine import is_industry_col
+            shared = {f"f_{key}": store.market_fits[:, [i]]
+                      for i, key in enumerate(store.x_names)
+                      if key != "intercept" and not is_industry_col(key)}
+            for i, key in enumerate(("model_count", "model_rank", "model_columns")):
+                shared[key] = store.market_fits[:, [i - 3]]
+            dummy.difference_update(shared)
+        result_bytes = len(dummy) * n_dates * n_factors * 4 + n_factors**2 * 16
+        if not policy.fits(memory(), result_bytes):
+            raise MemoryError("结果矩阵超出安全内存预算，请缩短日期区间或减少评估指标")
         arrays: Dict[str, np.ndarray] = {
             key: np.full((n_dates, n_factors), np.nan, dtype=np.float32) for key in dummy
         }
@@ -126,32 +157,43 @@ class BatchEvalRunner:
             need_daily_corr=planned["need_daily_corr"],
         )
         loader = FactorBatchLoader(store, self.factor_loader, batch_size=batch_size)
-        prev_labels: Dict[str, np.ndarray] = {}
-        n_batches = max(1, (len(names) + batch_size - 1) // batch_size)
-        n_workers = self._fit_workers(store, batch_size, n_workers)
+        requested_workers, requested_batch_size = n_workers, batch_size
+        cost = engine.batch_cost(len(arrays), loader.read_width)
+        planner = Planner(policy, cost, min(batch_size, n_factors), requested_workers, memory())
+        loader.batch_size = batch_size = planner.width
+        chunks = loader.chunks(names)
+        n_batches = len(chunks)
+        available = memory()
+        n_workers = planner.fresh(available, batch_size)
         say(
-            "setup",
-            "",
-            0.24,
-            f"{n_factors} 个因子, {n_dates} 日, 每批最多 {batch_size} 个, {n_workers} 进程; "
-            f"预估本批立方 {self._cube_gb(n_dates, len(store.symbols), batch_size):.1f}GB",
+            "setup", "", 0.24,
+            f"{n_factors} 个因子, {n_dates} 日, 每批最多 {batch_size} 个, 初始 {n_workers} 进程; "
+            f"立方 {cost.cube(batch_size) / GiB:.2f} GiB, 可用 {available.available / GiB:.2f} GiB, "
+            f"目标 {policy.target:.0%}, 预留至少 {policy.reserve:.0%}",
         )
         try:
-            for b, (chunk, cube) in enumerate(loader.iter_batches(names)):
-                say("load_factors", chunk[0], 0.25 + 0.52 * b / n_batches, f"读取因子批次 {b + 1}/{n_batches}")
-                engine.run(
-                    chunk,
-                    cube,
-                    acc_corr,
-                    acc_corr_n,
-                    arrays,
-                    name_index,
-                    prev_labels,
-                    progress=say,
-                    n_workers=n_workers,
-                    batch_i=b,
-                    n_batches=n_batches,
+            for b, chunk in enumerate(chunks):
+                n_workers = engine.prepare(planner, n_workers, len(chunk))
+                say("load_factors", chunk[0], 0.25 + 0.52 * b / n_batches,
+                    f"读取因子批次 {b + 1}/{n_batches}，{n_workers} 进程")
+                monitor = BatchMonitor()
+                n_workers = engine.run(
+                    chunk, loader, acc_corr, acc_corr_n, arrays, name_index, planner=planner,
+                    monitor=monitor, progress=say, n_workers=n_workers, batch_i=b, n_batches=n_batches,
                 )
+                monitor.sample(force=True)
+                planned_workers = planner.after(monitor, n_workers, len(chunk), n_batches - b - 1)
+                row = planner.history[-1]
+                detail = (f"批次 {b + 1}/{n_batches}，{n_workers} 进程，"
+                          f"最低可用 {monitor.low.available / GiB:.2f} GiB"
+                          f"（{row['min_available_ratio']:.1%}），CPU 平均 {row['cpu_percent']:.1f}%")
+                if monitor.low.commit_limit:
+                    detail += f"，最低提交余量 {monitor.low.commit_free / GiB:.2f} GiB"
+                detail += f"，{row['factor_days_per_sec']:.1f} 因子日/秒"
+                if planned_workers != n_workers:
+                    detail += f"，下批计划 {planned_workers} 进程"
+                say("resource", "", 0.25 + 0.52 * (b + 1) / n_batches, detail)
+                n_workers = planned_workers
         finally:
             engine.close()
         if engine.metric_errors:
@@ -185,7 +227,13 @@ class BatchEvalRunner:
                 progress=say,
             )
         say("crossday", "", 0.78, "跨日派生")
+        arrays.update(shared)
         arrays = CrossDayEngine().run(arrays, params, crossday_metrics)
+        shared_keys = {key for key in arrays if key in shared or
+                       (key.startswith("ma_f_") and key[3:] in shared) or
+                       (key.startswith("cum_f_") and key[4:] in shared)}
+        for key in shared_keys:
+            arrays[key] = np.broadcast_to(arrays[key], (n_dates, n_factors))
         with np.errstate(invalid="ignore", divide="ignore"):
             mean_corr = np.where(acc_corr_n > 0, acc_corr / acc_corr_n, np.nan)
         np.fill_diagonal(mean_corr, 1.0)
@@ -207,7 +255,10 @@ class BatchEvalRunner:
         say("write", "", 0.9, "写入 parquet")
         for key, arr in arrays.items():
             if arr.ndim == 2 and arr.shape[0] == n_dates:
-                writer.write_daily(key, arr, store.dates, names)
+                if key in shared_keys:
+                    writer.write_daily(key, arr[:, :1], store.dates, ["__market__"])
+                else:
+                    writer.write_daily(key, arr, store.dates, names)
         summary = writer.write_summary(arrays, names)
         writer.write_library(library)
         elapsed = time.perf_counter() - t0
@@ -219,12 +270,24 @@ class BatchEvalRunner:
             "run_id": run_id,
             "start": store.dates[0],
             "end": store.dates[-1],
+            "primary_label_end": store.primary_label_end,
+            "adjust": default_adjust(),
+            "n_quantiles": int(params["n_quantiles"]),
             "universe": universe,
             "horizon": horizon,
             "n_factors": n_factors,
             "n_dates": n_dates,
             "batch_size": batch_size,
             "n_workers": n_workers,
+            "resource": {
+                "target": policy.target, "reserve": policy.reserve,
+                "adaptive": policy.adaptive and requested_workers <= 0,
+                "requested_workers": requested_workers, "requested_batch_size": requested_batch_size,
+                "physical_bytes": available.total, "commit_limit_bytes": available.commit_limit or None,
+                "source_stocks": store.source_stocks, "active_stocks": len(store.symbols),
+                "batch_cube_bytes": cost.cube(batch_size), "batch_fixed_bytes": cost.fixed(batch_size),
+                "batches": planner.history,
+            },
             "dtype_daily": "float32",
             "precision_note": "日度输出 float32，与单因子 float64 允许约 1e-6 量级差",
             "metrics": sorted(set(daily_names + crossday_names + label_names + library_names)),
@@ -233,7 +296,10 @@ class BatchEvalRunner:
             "label_metrics": label_names,
             "library_metrics": library_names,
             "daily_keys": sorted(arrays.keys()),
-            "has_xt": store.x_t is not None,
+            "has_xt": bool(store.x_names),
+            "shared_daily_keys": sorted(shared_keys),
+            "style_weighting": params.get("style_weighting", "market_cap") if attribution else None,
+            "model_min_obs": params["model_min_obs"] if need_xt else None,
             "xt_full": bool(xt_full),
             "x_t_cols": list(store.x_names),
             "has_style": bool(store.style) or store.x_t is not None or planned["need_style"],
@@ -274,6 +340,7 @@ class BatchEvalRunner:
         n_pairs = n_batches * (n_batches - 1) // 2
         cols = [np.array([name_index[n] for n in chunk], dtype=int) for chunk in chunks]
         stride = max(1, int(stride))
+        sampled_mask = store.mask[::stride]
         tmpdir = tempfile.mkdtemp(prefix="yg_cross_corr_")
         paths: List[str] = []
         try:
@@ -284,14 +351,20 @@ class BatchEvalRunner:
                     0.78,
                     f"截面排名 {i + 1}/{n_batches}",
                 )
-                cube = loader.load_cube(chunk)
-                ranked = rank_cube_masked(
-                    cube, store.mask, min_obs=min_obs, stride=stride
-                )
-                del cube
+                cube = loader.load_cube(chunk)[::stride]
                 path = os.path.join(tmpdir, f"r{i}.npy")
-                np.save(path, np.ascontiguousarray(ranked, dtype=np.float32))
-                del ranked
+                # Window the rank conversion, rather than allocating a second
+                # full float64 cube and a third float32 copy.
+                ranked = np.lib.format.open_memmap(path, mode="w+", dtype=np.float32, shape=cube.shape)
+                try:
+                    block = max(1, (64 << 20) // max(1, cube[0].nbytes * 2))
+                    for start in range(0, len(cube), block):
+                        window = slice(start, start + block)
+                        ranked[window] = rank_cube_masked(
+                            cube[window], sampled_mask[window], min_obs=min_obs,
+                        )
+                finally:
+                    del cube, ranked
                 paths.append(path)
             done = 0
             for i in range(n_batches):
@@ -309,9 +382,8 @@ class BatchEvalRunner:
                             block, block_n = accumulate_spearman_cross_corr(
                                 ranked_i,
                                 ranked_j,
-                                store.mask,
+                                sampled_mask,
                                 min_obs=min_obs,
-                                stride=stride,
                             )
                         finally:
                             del ranked_j
@@ -399,74 +471,6 @@ class BatchEvalRunner:
             "need_style": need_style,
             "need_daily_corr": need_daily_corr,
         }
-
-    @staticmethod
-    def _cube_gb(n_dates: int, n_stocks: int, n_factors: int) -> float:
-        return n_dates * n_stocks * n_factors * 4 / (1024 ** 3)
-
-    @staticmethod
-    def _available_ram_bytes() -> int:
-        """本机可用内存；估不准时退回 24GB 总容量的保守假设。"""
-        try:
-            import ctypes
-
-            class _MemStatus(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_ulong),
-                    ("dwMemoryLoad", ctypes.c_ulong),
-                    ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong),
-                    ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong),
-                    ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-                ]
-
-            stat = _MemStatus()
-            stat.dwLength = ctypes.sizeof(_MemStatus)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
-                # 留 4GB 给 OS / 浏览器 / Cursor，避免顶到 99%
-                return max(int(stat.ullAvailPhys) - 4 * (1024 ** 3), 2 * (1024 ** 3))
-        except Exception:
-            pass
-        try:
-            import psutil
-
-            return max(int(psutil.virtual_memory().available) - 4 * (1024 ** 3), 2 * (1024 ** 3))
-        except Exception:
-            return 20 * (1024 ** 3)
-
-    @staticmethod
-    def _fit_workers(store: SharedPanelStore, batch_size: int, requested: int) -> int:
-        """``requested>0`` 用指定值；``<=0`` 按 CPU 与可用内存自动收敛。"""
-        import os
-
-        cpu = os.cpu_count() or 4
-        want = int(requested)
-        if want > 0:
-            return max(1, min(want, cpu))
-        want = max(1, cpu - 1)
-        n_dates = len(store.dates)
-        n_stocks = len(store.symbols)
-        # 面板在父进程与 SharedMemory 各一份（Windows spawn）
-        panel = n_dates * n_stocks * 4
-        panel_bytes = panel * (2 + len(store.fwd) + (len(store.style) if store.style else 0))
-        if store.x_t is not None:
-            shape = tuple(int(x) for x in store.x_t.shape)
-            xt = 4
-            for dim in shape:
-                xt *= dim
-            panel_bytes += xt
-        panel_bytes *= 2
-        cube = n_dates * n_stocks * batch_size * 4
-        labels = n_dates * n_stocks * batch_size
-        used = panel_bytes + cube * 2 + labels + 1.5 * (1024 ** 3)
-        budget = BatchEvalRunner._available_ram_bytes()
-        worker_rss = 0.45 * (1024 ** 3)
-        while want > 1 and used + want * worker_rss > budget:
-            want -= 1
-        return want
 
     @staticmethod
     def _probe_keys(metrics: Sequence, params: dict, n_q: int, x_names: Optional[Sequence[str]] = None) -> set:

@@ -19,6 +19,15 @@ from ..context import DayContext
 from .dividend import DividendBook, load_dividend_schedule
 
 
+def _align(panel, reference):
+    if not panel.index.equals(reference.index):
+        panel = panel.copy(deep=False)
+        panel.index = pd.to_datetime(panel.index).strftime("%Y-%m-%d")
+    if not panel.index.equals(reference.index) or not panel.columns.equals(reference.columns):
+        return panel.reindex(index=reference.index, columns=reference.columns)
+    return panel
+
+
 class PanelStore:
     def __init__(
         self,
@@ -46,7 +55,10 @@ class PanelStore:
             raise ValueError("PanelStore 必须包含 open")
         self.factors: Dict[str, np.ndarray] = {}
         for name, arr in (factors or {}).items():
-            panel = np.asarray(arr, dtype=np.float64)
+            # Preserve the on-disk float32 factor precision. Custom float64 inputs stay exact.
+            panel = np.asarray(arr)
+            if panel.dtype not in (np.float32, np.float64):
+                panel = panel.astype(np.float64)
             if panel.shape != (n_dates, n_stocks):
                 raise ValueError(f"因子 {name} 形状 {panel.shape}，期望 {(n_dates, n_stocks)}")
             self.factors[str(name)] = panel
@@ -61,6 +73,7 @@ class PanelStore:
             if arr.size != n_stocks:
                 raise ValueError(f"delist_on 长度 {arr.size}，期望 {n_stocks}")
             self.delist_on = arr
+        self.symbol_index = {symbol: i for i, symbol in enumerate(self.symbols)}
         self._index = {date: i for i, date in enumerate(self.dates)}
         self.active_start = str(active_start) if active_start else (self.dates[0] if self.dates else "")
         self.active_index = 0
@@ -72,6 +85,7 @@ class PanelStore:
             else:
                 raise ValueError(f"面板没有 {self.active_start} 及之后的交易日")
         self.dividends: DividendBook = dict(dividends or {})
+        self.splits = {}
 
     @property
     def run_dates(self) -> List[str]:
@@ -126,6 +140,7 @@ class PanelStore:
         factor_loader: Optional[FactorPanelLoader] = None,
         adjust: Optional[str] = None,
         asset_class: str = "stock",
+        compact: bool = False,
     ) -> "PanelStore":
         kind = str(asset_class or "stock").strip().lower()
         if kind in {"etf", "fund"}:
@@ -139,15 +154,15 @@ class PanelStore:
         market_loader = market_loader or MarketPanelLoader()
         log = logging.getLogger("StrategyEngine")
         exec_adjust = "none" if adjust is None else str(adjust).strip().lower()
+        if exec_adjust != "none":
+            raise ValueError("股票成交与估值必须使用原价，请通过 ctx.history 选择研究价格")
         log.info("成交价未复权 adjust=%s（因子 bin 仍按其计算口径）", exec_adjust)
         fetch_start = _warmup_start(market_loader, start, warmup)
         if warmup and fetch_start != start:
             log.info("预热 %s 个交易日，加载 %s ~ %s，回测从 %s 起", warmup, fetch_start or "库起点", end or "库终点", start)
         else:
             log.info("加载 open %s ~ %s", start or "库起点", end or "库终点")
-        requested_market = ["open", *[
-            str(field) for field in market_fields if str(field) != "open"
-        ]]
+        requested_market = list(dict.fromkeys(["open", "close", "adj_factor", *market_fields]))
         loaded_market = market_loader.load_fields(
             requested_market,
             start_date=fetch_start,
@@ -157,7 +172,7 @@ class PanelStore:
         open_panel = loaded_market["open"]
         if open_panel.empty:
             raise ValueError("open 面板为空")
-        open_panel = open_panel.copy()
+        open_panel = open_panel.copy(deep=False)
         open_panel.index = pd.to_datetime(open_panel.index).strftime("%Y-%m-%d")
         if fetch_start:
             open_panel = open_panel.loc[open_panel.index >= fetch_start]
@@ -178,11 +193,11 @@ class PanelStore:
             log.info("加载 %s", name)
             panel = loaded_market.get(name)
             if panel is None or panel.empty:
+                if name in {"close", "adj_factor"}:
+                    raise ValueError(f"股票回测缺少必要行情 {name}")
                 log.warning("行情字段 %s 为空，跳过", name)
                 continue
-            aligned = panel.copy()
-            aligned.index = pd.to_datetime(aligned.index).strftime("%Y-%m-%d")
-            aligned = aligned.reindex(index=open_panel.index, columns=open_panel.columns)
+            aligned = _align(panel, open_panel)
             market[name] = aligned.to_numpy(dtype=np.float64)
         log.info("构建股票池 mask")
         mask_frame = build_universe_mask(
@@ -194,31 +209,65 @@ class PanelStore:
         )
         delist_dates = delist_on(symbols, market_loader.storage)
         factor_panels: Dict[str, np.ndarray] = {}
+        factor_info = {}
+        eligible = mask_frame.to_numpy(dtype=bool)
+        source_count = len(symbols)
+        # Include warmup and all historical members. Keep prices on *every* date,
+        # even after an index exit, so existing holdings can be marked and sold.
+        if compact:
+            keep = eligible.any(axis=0)
+            if keep.any() and not keep.all():
+                open_panel = open_panel.loc[:, keep]
+                symbols = list(open_panel.columns.astype(str))
+                eligible = np.ascontiguousarray(eligible[:, keep])
+                market = {key: np.ascontiguousarray(value[:, keep]) for key, value in market.items()}
+                delist_dates = np.asarray(delist_dates)[keep]
+        first = int(open_panel.index.searchsorted(start)) if start else 0
+        sizes = eligible[first:].sum(axis=1)
         names = [str(n) for n in (factors or ()) if n]
         if names:
             log.info("加载因子 %s", names)
             loader = factor_loader or FactorPanelLoader()
-            loaded = loader.load_many(names, start_date=dates[0], end_date=dates[-1])
+            subset = {"symbols": symbols} if len(symbols) < source_count else {}
+            loaded = loader.load_many(names, start_date=dates[0], end_date=dates[-1], **subset)
             for name in names:
                 panel = loaded.get(name)
                 if panel is None or panel.empty:
                     raise ValueError(f"因子 {name} 没有数据")
-                aligned = panel.copy()
-                aligned.index = pd.to_datetime(aligned.index).strftime("%Y-%m-%d")
-                aligned = aligned.reindex(index=open_panel.index, columns=open_panel.columns)
-                factor_panels[name] = aligned.to_numpy(dtype=np.float64)
+                aligned = _align(panel, open_panel)
+                values = aligned.to_numpy(copy=False)
+                factor_panels[name] = values
+                storage = getattr(loader, "storage", None)
+                info = storage.factor_info(name) if hasattr(storage, "factor_info") else {}
+                last = info.get("processed_through")
+                counts = (np.isfinite(values[first:]) & eligible[first:]).sum(axis=1)
+                if last and last < dates[-1]:
+                    log.warning("因子 %s 仅处理至 %s，回测止于 %s", name, last, dates[-1])
+                info.update(
+                    freshness=("stale" if last < dates[-1] else "current") if last else "unknown",
+                    empty_dates=[d for d, n, size in zip(dates[first:], counts, sizes)
+                                 if not n and size],
+                    coverage=float(counts.sum() / max(1, sizes.sum())),
+                )
+                factor_info[name] = info
         dividends = _load_stock_dividends(market_loader, dates, symbols, log)
         log.info("面板就绪")
-        return cls(
+        store = cls(
             dates=dates,
             symbols=symbols,
             market=market,
-            mask=mask_frame.to_numpy(dtype=bool),
+            mask=eligible,
             factors=factor_panels,
             active_start=start,
             delist_on=delist_dates,
             dividends=dividends,
         )
+        store.source_info = {
+            "market_generation": getattr(getattr(market_loader, "projection", None), "generation_id", None),
+            "factors": factor_info, "source_stocks": source_count, "panel_stocks": len(symbols),
+            "research_adjust": "hfq", "execution_adjust": "none",
+        }
+        return store
 
     @classmethod
     def _load_etf(
@@ -241,7 +290,7 @@ class PanelStore:
         open_panel = market_loader.load_etf_open(start_date=fetch_start, end_date=end)
         if open_panel.empty:
             raise ValueError("ETF open 面板为空")
-        open_panel = open_panel.copy()
+        open_panel = open_panel.copy(deep=False)
         open_panel.index = pd.to_datetime(open_panel.index).strftime("%Y-%m-%d")
         if fetch_start:
             open_panel = open_panel.loc[open_panel.index >= fetch_start]
@@ -270,9 +319,7 @@ class PanelStore:
             if panel is None or panel.empty:
                 log.warning("ETF 字段 %s 为空，跳过", name)
                 continue
-            aligned = panel.copy()
-            aligned.index = pd.to_datetime(aligned.index).strftime("%Y-%m-%d")
-            aligned = aligned.reindex(index=open_panel.index, columns=open_panel.columns)
+            aligned = _align(panel, open_panel)
             market[name] = aligned.to_numpy(dtype=np.float64)
         mask = _etf_listing_mask(dates, symbols, market_loader.storage, market["open"])
         delist_dates = _etf_delist_on(symbols, market_loader.storage)
@@ -302,14 +349,16 @@ class PanelStore:
             aligned.index = pd.to_datetime(aligned.index).strftime("%Y-%m-%d")
             aligned = aligned.reindex(index=open_panel.index, columns=open_panel.columns)
             pre_arr = aligned.to_numpy(dtype=np.float64)
+        splits = {}
         if close_arr is not None and pre_arr is not None:
-            factor = etf_qfq_factor(close_arr, pre_arr)
-            n_jump = int((~np.isclose(factor[:-1], factor[1:], rtol=1e-9, atol=0)).sum())
-            if n_jump:
-                log.info("ETF 份额折算前复权，面板内 %s 次跳变", n_jump)
-            _apply_etf_qfq(market, factor)
-        log.info("ETF 面板就绪")
-        return cls(
+            # A split changes units on its effective date. Never rewrite past execution prices.
+            steps = _etf_share_steps(close_arr, pre_arr)
+            market["adj_factor"] = np.cumprod(steps, axis=0)
+            for i in np.flatnonzero((steps != 1).any(axis=1)):
+                idx = np.flatnonzero(steps[i] != 1)
+                splits[dates[i]] = (idx, steps[i, idx])
+            log.info("ETF 份额折算 %s 日，原价撮合，研究窗口后复权", len(splits))
+        store = cls(
             dates=dates,
             symbols=symbols,
             market=market,
@@ -318,6 +367,10 @@ class PanelStore:
             active_start=start,
             delist_on=delist_dates,
         )
+        store.splits = splits
+        store.source_info = {"execution_adjust": "none", "research_adjust": "hfq" if "adj_factor" in market else "none",
+                             "split_source": "pre_close", "split_days": len(splits)}
+        return store
 
     def date_index(self, date: str) -> int:
         try:
@@ -376,51 +429,28 @@ class PanelStore:
 
 
 _ETF_QFQ_MIN_STEP = 0.15
-_ETF_PRICE_FIELDS = frozenset({"open", "high", "low", "close", "pre_close"})
-_ETF_VOLUME_FIELDS = frozenset({"vol"})
 
 
-def etf_qfq_factor(
-    close: np.ndarray,
-    pre_close: np.ndarray,
-    *,
-    min_step: float = _ETF_QFQ_MIN_STEP,
-) -> np.ndarray:
-    """用次日 pre_close / 当日 close 累积前复权因子，末日为 1。
-
-    ETF 份额折算会把价格腰斩、股数加倍；Tushare 已改 pre_close，但成交价仍是折算后的。
-    不复权则持仓市值在折算日蒸发。
-    """
-    close_arr = np.asarray(close, dtype=np.float64)
-    pre_arr = np.asarray(pre_close, dtype=np.float64)
-    if close_arr.shape != pre_arr.shape:
-        raise ValueError(f"close {close_arr.shape} 与 pre_close {pre_arr.shape} 不一致")
-    n_dates, n_symbols = close_arr.shape
-    factor = np.ones((n_dates, n_symbols), dtype=np.float64)
-    if n_dates < 2:
-        return factor
-    with np.errstate(divide="ignore", invalid="ignore"):
-        step = pre_arr[1:] / close_arr[:-1]
-    good = np.isfinite(step) & (close_arr[:-1] > 0) & (pre_arr[1:] > 0)
-    jumped = good & (step > 0.05) & (step < 20.0)
-    jumped &= np.abs(np.log(np.clip(step, 1e-12, 1e12))) >= np.log(1.0 + float(min_step))
-    acc = np.ones(n_symbols, dtype=np.float64)
-    for t in range(n_dates - 2, -1, -1):
-        acc = np.where(jumped[t], acc * step[t], acc)
-        factor[t] = acc
-    return factor
+def _etf_share_steps(close, pre_close, min_step=_ETF_QFQ_MIN_STEP):
+    """根据当日 pre_close 和前日 close 推断折算，兼容合并份额。"""
+    close = np.asarray(close, dtype=np.float64)
+    pre_close = np.asarray(pre_close, dtype=np.float64)
+    if close.shape != pre_close.shape:
+        raise ValueError("ETF close 和 pre_close 形状不一致")
+    steps = np.ones_like(close)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ratio = pre_close[1:] / close[:-1]
+    valid = (close[:-1] > 0) & (pre_close[1:] > 0) & (ratio > .05) & (ratio < 20)
+    jumped = valid & (np.abs(np.log(np.clip(ratio, 1e-12, 1e12))) >= np.log1p(min_step))
+    np.divide(1., ratio, out=steps[1:], where=jumped)
+    return steps
 
 
-def _apply_etf_qfq(market: Dict[str, np.ndarray], factor: np.ndarray) -> None:
-    for name, panel in list(market.items()):
-        arr = np.asarray(panel, dtype=np.float64)
-        if arr.shape != factor.shape:
-            continue
-        if name in _ETF_PRICE_FIELDS:
-            market[name] = arr * factor
-        elif name in _ETF_VOLUME_FIELDS:
-            with np.errstate(divide="ignore", invalid="ignore"):
-                market[name] = arr / factor
+def etf_qfq_factor(close: np.ndarray, pre_close: np.ndarray, *,
+                   min_step: float = _ETF_QFQ_MIN_STEP) -> np.ndarray:
+    """兼容研究工具的前复权系数，不参与回测。"""
+    adj = np.cumprod(_etf_share_steps(close, pre_close, min_step), axis=0)
+    return adj / adj[-1:] if len(adj) else adj
 
 
 def _load_stock_dividends(market_loader, dates: Sequence[str], symbols: Sequence[str], log) -> DividendBook:

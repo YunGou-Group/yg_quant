@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""网页用的程序化入口。命令行回测仍是 python -m StrategyEngine，不经过这里。"""
+"""CLI、Web 和本地 Python 共用的回测入口。"""
 
 from __future__ import annotations
 
 import json
+import math
 import logging
 import re
 from datetime import datetime
@@ -14,11 +15,14 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 
 import pandas as pd
 
+import trading_costs as rates
+
 from DataStore import HS300_SYMBOL, MarketPanelLoader
 from yg_quant_repo import default_data_dir, strategy_runs_dir
 
 from .allocators import REGISTRY, get_allocator
 from .backtest import Engine, PanelStore, summarize, trades_frame, write_run_snapshot
+from .backtest.dataset import BacktestDataset
 from .backtest.report import _aligned_nav
 from Universes.catalog import (
     default_benchmark,
@@ -35,17 +39,12 @@ _SAFE_STEM = re.compile(r"^[\w.\-]+$")
 _Echo = Optional[Callable[[str], None]]
 
 WEB_DEFAULT_START = "2023-01-01"
-DEFAULT_COSTS = {
-    "commission": 0.0001,
-    "stamp": 0.0005,
-    "slippage": 0.00258,
-    "min_commission": 5.0,
-}
+DEFAULT_COSTS = rates.default_costs()
 STOCK_COSTS = DEFAULT_COSTS
 
 
 def cost_defaults(strategy_name: Optional[str] = None) -> Dict[str, float]:
-    """默认万一佣金、0.00258 滑点、单笔最低 5 元；股票另加卖出印花税。策略可用 cost_kwargs 覆盖。"""
+    """默认万一佣金、万九滑点、单笔最低 5 元；股票另加卖出印花税。策略可用 cost_kwargs 覆盖。"""
     out = dict(STOCK_COSTS)
     spec = by_name().get(str(strategy_name or ""))
     fn = getattr(spec, "cost_kwargs", None)
@@ -131,6 +130,7 @@ def catalog_meta() -> Dict[str, Any]:
             "tail_confidence": 0.95,
             "mu_model": "geometric",
             "cash": 1_000_000.0,
+            "delist_mode": "zero",
             **DEFAULT_COSTS,
         },
     }
@@ -191,14 +191,25 @@ def args_from_payload(payload: Mapping[str, Any]) -> SimpleNamespace:
             else costs["min_commission"]
         ),
         out=_opt_str(payload.get("out")),
+        delist_mode=str(payload.get("delist_mode") or "zero"),
         benchmark=benchmark,
         no_benchmark=no_benchmark,
     )
+    if args.delist_mode not in {"last_price", "zero"}:
+        raise ValueError("delist_mode 必须是 zero 或 last_price")
+    if not math.isfinite(args.cash) or args.cash <= 0:
+        raise ValueError("初始资金必须为正")
+    for name in DEFAULT_COSTS:
+        value = getattr(args, name)
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"{name} 必须是非负有限数")
+    if args.slippage >= 1:
+        raise ValueError("slippage 必须小于 1")
     bind_strategy_fields(args, payload, strategy)
     return args
 
 
-def build(args):
+def build(args, *, dataset: Optional[BacktestDataset] = None):
     names = by_name()
     if args.strategy not in names:
         raise ValueError(f"未知策略 {args.strategy!r}，可选: {sorted(names)}")
@@ -221,7 +232,8 @@ def build(args):
         strategy = spec.from_cli(args, allocator)
     except SystemExit as exc:
         raise ValueError(str(exc) or f"{args.strategy} 参数不完整") from exc
-    store = PanelStore.load(
+    load = dataset.load if dataset is not None else PanelStore.load
+    store = load(
         start=args.start,
         end=args.end,
         universe=args.universe,
@@ -231,37 +243,102 @@ def build(args):
     return store, strategy, shorten_run_tag(spec.run_tag(args) + suffix)
 
 
+class BacktestResult(dict):
+    """JSON-compatible snapshot with optional in-process detail tables."""
+
+    def __init__(self, snapshot, result):
+        super().__init__(snapshot)
+        self._result = result
+
+    @property
+    def metrics(self):
+        return self["metrics"]
+
+    @property
+    def equity(self):
+        return self._result.equity()
+
+    @property
+    def trades(self):
+        return trades_frame(self._result)
+
+    @property
+    def targets(self):
+        return self._result.targets
+
+    @property
+    def positions(self):
+        return self._result.positions
+
+    @property
+    def events(self):
+        return self._result.events
+
+
 def run_backtest(
-    payload: Mapping[str, Any],
+    payload: Optional[Mapping[str, Any]] = None,
     *,
     save: bool = True,
     echo: _Echo = None,
     progress: _Echo = None,
-) -> Dict[str, Any]:
-    args = args_from_payload(payload)
+    result_mode: str = "standard",
+    dataset: Optional[BacktestDataset] = None,
+    **options,
+) -> BacktestResult:
+    config = dict(payload or {})
+    config.update(options)
+    if "factors" in config:
+        if "factor" in config:
+            raise ValueError("factor 与 factors 只能指定一项")
+        names = config.pop("factors")
+        config["factor"] = names if isinstance(names, str) else ",".join(names)
+    if result_mode not in {"standard", "metrics", "full"}:
+        raise ValueError("未知 result_mode")
+    capture = result_mode != "metrics"
+    args = args_from_payload(config)
     _say(echo, f"开始回测 strategy={args.strategy} {args.start} ~ {args.end or '最新'}")
     _phase(progress, "loading_panel")
-    store, strategy, tag = build(args)
+    store, strategy, tag = build(args) if dataset is None else build(args, dataset=dataset)
     _say(echo, "面板已加载，开始逐日撮合")
     _phase(progress, "matching")
     result = Engine(
         store,
         initial_cash=args.cash,
+        delist_mode=args.delist_mode,
+        capture=capture,
+        dense=result_mode == "full",
         commission=args.commission,
         stamp=args.stamp,
         slippage=getattr(args, "slippage", 0.0),
         min_commission=getattr(args, "min_commission", 0.0),
     ).run(strategy)
-    equity_df = result.equity()
-    out = Path(args.out) if args.out else (
-        strategy_runs_dir("backtest") / f"{tag}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+    out = Path(args.out).expanduser().resolve() if args.out else (
+        strategy_runs_dir("backtest") / f"{tag}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.parquet"
     )
-    trades_path = out.with_name(f"{out.stem}_trades.csv")
+    if out.suffix not in {".csv", ".parquet"}:
+        raise ValueError("out 需要 .csv 或 .parquet 后缀")
     snap_path = out.with_suffix(".json")
+    files = {}
     if save:
         out.parent.mkdir(parents=True, exist_ok=True)
-        equity_df.to_csv(out, encoding="utf-8")
-        trades_frame(result).to_csv(trades_path, index=False, encoding="utf-8")
+        tables = {"equity": result.equity().rename_axis("date").reset_index()}
+        if capture:
+            tables.update(trades=trades_frame(result), positions=result.positions, events=result.events)
+        if result_mode == "full":
+            tables["targets"] = pd.DataFrame([
+                {"date": d, "action": t.action if t else "flat", "reason": t.reason if t else "",
+                 "weights": json.dumps(t.weights if t else {}, sort_keys=True)}
+                for d, t in zip(result.dates, result.targets)
+            ])
+        for key, table in tables.items():
+            suffix = out.suffix if key in {"equity", "trades"} else ".parquet"
+            path = out if key == "equity" else out.with_name(f"{out.stem}_{key}{suffix}")
+            if suffix.lower() == ".csv":
+                table.to_csv(path, index=False, encoding="utf-8")
+            else:
+                table.to_parquet(path, index=False)
+            files[key] = str(path)
+        files["snapshot"] = str(snap_path)
     bench = None
     symbol = "" if args.no_benchmark else str(args.benchmark or "").strip()
     if symbol and symbol.lower() not in {"none", "off"}:
@@ -282,6 +359,8 @@ def run_backtest(
             _LOG.warning("基准 %s 加载失败，跳过超额", symbol)
             bench = None
             symbol = ""
+    if result.skips or result.fallbacks:
+        _say(echo, f"跳过调仓 {len(result.skips)} 次，模型回退 {len(result.fallbacks)} 次")
     stats = summarize(result, benchmark=bench, risk_free_rate=args.risk_free_rate)
     equity = _equity_payload(result, bench)
     snapshot = {
@@ -290,7 +369,15 @@ def run_backtest(
         "tag": tag,
         "strategy": args.strategy,
         "allocator": args.allocator,
-        "files": {"equity": str(out), "trades": str(trades_path), "snapshot": str(snap_path)},
+        "files": files,
+        "schema_version": 2,
+        "valuation": "close",
+        "signal_time": "close_T",
+        "execution_time": "open_T+1",
+        "result_mode": result_mode,
+        "skips": result.skips,
+        "fallbacks": result.fallbacks,
+        "source": getattr(store, "source_info", {}),
         "params": _run_params(args),
         "metrics": stats,
         "equity": equity,
@@ -299,20 +386,12 @@ def run_backtest(
     }
     if save:
         write_run_snapshot(snap_path, snapshot)
-    return snapshot
+    return BacktestResult(snapshot, result)
 
 
 def _has_current_attribution(snap: Path) -> bool:
-    dest = Path(snap).with_name(f"{Path(snap).stem}_attribution.json")
-    if not dest.is_file():
-        return False
-    try:
-        data = json.loads(dest.read_text(encoding="utf-8"))
-    except Exception:
-        return False
-    from StrategyEngine.attribution.evaluate import is_current_report
-
-    return is_current_report(data)
+    from .attribution.report_store import has_attribution
+    return has_attribution(snap)
 
 
 def list_snapshots(limit: int = 40) -> List[Dict[str, Any]]:
@@ -395,6 +474,7 @@ def _run_params(args) -> dict:
         "tail_confidence": args.tail_confidence,
         "mu_model": args.mu_model,
         "cash": args.cash,
+        "delist_mode": getattr(args, "delist_mode", "zero"),
         "commission": args.commission,
         "stamp": args.stamp,
         "slippage": getattr(args, "slippage", 0.0),
@@ -427,7 +507,8 @@ def _equity_from_csv(data: Mapping[str, Any], json_path: Path) -> Dict[str, Any]
     csv_path = Path(csv_name) if csv_name else json_path.with_suffix(".csv")
     if not csv_path.is_file():
         return {"dates": [], "nav": []}
-    frame = pd.read_csv(csv_path, index_col=0)
+    frame = (pd.read_parquet(csv_path).set_index("date") if csv_path.suffix == ".parquet"
+             else pd.read_csv(csv_path, index_col=0))
     if "nav" not in frame.columns or frame.empty:
         return {"dates": [], "nav": []}
     nav = pd.to_numeric(frame["nav"], errors="coerce")

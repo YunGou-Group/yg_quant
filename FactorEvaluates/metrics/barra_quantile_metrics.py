@@ -21,7 +21,7 @@ from ..matrix_utils import (
     rank_cols,
     result_from_daily,
 )
-from .quantile_metric import N_QUANTILES_PARAM, _ensure_labels, _group_mean
+from .quantile_metric import N_QUANTILES_PARAM, _ensure_labels
 
 MIN_OBS = 10
 
@@ -170,15 +170,15 @@ class LongShortBarraExposureMetric(BaseMetric):
             return out
         labels = _ensure_labels(batch_ctx, n_q)
         n_styles = min(b.shape[1], len(names))
-        finite_f = np.isfinite(f)
-        for si in range(n_styles):
-            style = names[si]
-            col = np.asarray(b[:, si], dtype=np.float64)
-            style_ok = np.isfinite(col)
-            # 风格缺失的股票不进组均值；与因子列掩码对齐
-            lab = np.where(finite_f & style_ok[:, None], labels, 0)
+        groups = np.where(np.isfinite(f), labels, 0) + np.arange(p) * (n_q + 1)
+        for si, style in enumerate(names[:n_styles]):
+            valid = np.isfinite(b[:, si])
+            bins = groups[valid].ravel()
+            count = np.bincount(bins, minlength=p * (n_q + 1))
+            total = np.bincount(bins, weights=np.repeat(b[valid, si], p), minlength=count.size)
+            means = (total / np.where(count, count, np.nan)).reshape(p, n_q + 1)
             for qi in range(1, n_q + 1):
-                out[f"barra_exposure_Q{qi}_{style}"] = _group_mean(col, lab, qi, 1)
+                out[f"barra_exposure_Q{qi}_{style}"] = means[:, qi]
         return out
 
     def compute(self, ctx: EvalContext, params: Mapping[str, Any]) -> MetricResult:
@@ -257,23 +257,31 @@ class BarraQuantileCorrelationMetric(BaseMetric):
         labels = _ensure_labels(batch_ctx, n_q)
         n_styles = min(b.shape[1], len(names))
         min_obs = max(MIN_OBS, int(params.get("min_obs", MIN_OBS)))
-        finite_f = np.isfinite(f)
-        for si in range(n_styles):
-            style = names[si]
-            col = np.asarray(b[:, si], dtype=np.float64)
-            style_ok = np.isfinite(col)
+        # Pack each factor/quantile into a short column. Rank only within that
+        # column, retaining pairwise missingness and average ranks for ties.
+        rows, cols = np.nonzero((labels > 0) & np.isfinite(f))
+        if not rows.size:
+            return out
+        group = cols * n_q + labels[rows, cols] - 1
+        order = np.argsort(group, kind="stable")
+        rows, cols, group = rows[order], cols[order], group[order]
+        counts = np.bincount(group, minlength=p * n_q)
+        pos = np.arange(len(group)) - (np.cumsum(counts) - counts)[group]
+        shape = (counts.max(), p * n_q)
+        packed = np.full(shape, np.nan)
+        packed[pos, group] = f[rows, cols]
+        for si, style in enumerate(names[:n_styles]):
+            other = np.full(shape, np.nan)
+            other[pos, group] = b[rows, si]
+            common = np.where(np.isfinite(other), packed, np.nan)
+            corr = pearson_cols(rank_cols(common), rank_cols(other), min_obs=min_obs)
             for qi in range(1, n_q + 1):
-                sel = (labels == qi) & finite_f & style_ok[:, None]
-                fm = np.where(sel, f, np.nan)
-                sm = np.where(sel, col[:, None], np.nan)
-                out[f"barra_corr_Q{qi}_{style}"] = pearson_cols(
-                    rank_cols(fm), rank_cols(sm), min_obs=min_obs
-                )
+                out[f"barra_corr_Q{qi}_{style}"] = corr[qi - 1::n_q]
         return out
 
     def compute(self, ctx: EvalContext, params: Mapping[str, Any]) -> MetricResult:
         daily = apply_daily_matrix(self, ctx, params)
-        ctx.intermediates["barra_quantile_correlation"] = True
+        ctx.intermediates["barra_quantile_correlation"] = daily
         n_q = int(params.get("n_quantiles", 10))
         return result_from_daily(
             daily,
@@ -302,7 +310,9 @@ class LongShortBarraCorrMetric(BaseMetric):
         # 交互：先算分位相关，再派生
         n_q = int(params.get("n_quantiles", 10))
         direction = str(params.get("barra_direction", "linear"))
-        daily = apply_daily_matrix(BarraQuantileCorrelationMetric(), ctx, params)
+        daily = ctx.intermediates.get("barra_quantile_correlation")
+        if not isinstance(daily, dict):
+            daily = apply_daily_matrix(BarraQuantileCorrelationMetric(), ctx, params)
         arrays = {k: v.to_numpy(dtype=np.float64)[:, None] for k, v in daily.items()}
         rank = ctx.intermediates.get("daily_rank_ic")
         if isinstance(rank, pd.Series):

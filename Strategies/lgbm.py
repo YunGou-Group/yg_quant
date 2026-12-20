@@ -7,7 +7,7 @@
 
 每个调仓日：
 1. 回看 lookback，按约 horizon/4 日抽样已实现截面，减轻 20 日收益重叠
-2. 标签是截面收益五档相关度（0–4），用 LambdaRank 学排序，不是个股收益 MSE
+2. 标签按完整截面收益排名分档（uniform / head / binary）。排序用 LambdaRank，二分类用分类器
 3. 预测分截面 z 后与等权 z 按 blend 混合，再与上期分数平滑，压换手
 
 每 --refit 个交易日重训一次，同一模型沿用到下次重训；调仓日只用冻结模型打分。
@@ -22,6 +22,10 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from Strategies._rank_sampling import RankOptions, relevance as _relevance_from_returns, sample_group as _cap_group
+
+from DataStore.returns import training_window, price_return
+
 from StrategyEngine.allocators import Allocator, EqualWeight
 from StrategyEngine.context import DayContext
 from StrategyEngine.holdings import TargetHoldings
@@ -31,6 +35,7 @@ from Strategies._factor_combo import (
     cross_section_z,
     equal_weight_scores,
     parse_factor_list,
+    top_indices,
 )
 from Strategies.rebalance_schedule import RebalanceGate, RebalanceSpec, parse_rebalance, spec_from_cli
 
@@ -41,9 +46,9 @@ DEFAULT_LOOKBACK = 252
 DEFAULT_HORIZON = 20
 DEFAULT_REFIT = 20
 DEFAULT_MIN_ROWS = 400
-DEFAULT_BLEND = 0.45
-DEFAULT_SMOOTH = 0.40
-MAX_GROUP = 512
+DEFAULT_BLEND = 1.0
+DEFAULT_SMOOTH = 0.8
+MAX_GROUP = 0  # Unlimited stocks per cross section.
 MAX_GROUPS = 80
 MIN_GROUPS = 12
 N_GRADES = 5
@@ -59,7 +64,7 @@ _LGB_RANK_PARAMS = {
     "reg_lambda": 2.0,
     "lambdarank_truncation_level": 50,
     "random_state": 42,
-    "n_jobs": 1,
+    "n_jobs": 4,
     "verbosity": -1,
 }
 
@@ -76,41 +81,6 @@ def _day_stride(horizon: int) -> int:
     return max(1, int(horizon) // 4)
 
 
-def _relevance_from_returns(y: np.ndarray, n_grades: int = N_GRADES) -> np.ndarray:
-    """截面收益分档：0 最差，n_grades-1 最好。LambdaRank 默认 label_gain 只有 31 档，不能用 1..n 名次。"""
-    y = np.asarray(y, dtype=np.float64)
-    n = int(y.shape[0])
-    if n == 0:
-        return np.empty(0, dtype=np.int32)
-    order = np.argsort(y, kind="mergesort")
-    ranks = np.empty(n, dtype=np.float64)
-    ranks[order] = np.arange(n, dtype=np.float64)
-    grades = np.floor(ranks * int(n_grades) / n).astype(np.int32)
-    return np.clip(grades, 0, int(n_grades) - 1)
-
-
-def _cap_group(
-    x: np.ndarray, y: np.ndarray, max_n: int, rng: np.random.Generator
-) -> Tuple[np.ndarray, np.ndarray]:
-    n = int(y.shape[0])
-    grades = _relevance_from_returns(y)
-    if n <= max_n:
-        return x, grades
-    top = np.where(grades == N_GRADES - 1)[0]
-    bot = np.where(grades == 0)[0]
-    keep = np.unique(np.concatenate([top, bot]))
-    if int(keep.size) > max_n:
-        keep = rng.choice(keep, size=int(max_n), replace=False)
-    else:
-        rest = np.setdiff1d(np.arange(n), keep, assume_unique=False)
-        need = int(max_n) - int(keep.size)
-        if need > 0 and rest.size > 0:
-            pick = rng.choice(rest, size=min(need, int(rest.size)), replace=False)
-            keep = np.concatenate([keep, pick])
-    keep.sort()
-    return x[keep], grades[keep]
-
-
 def stack_realized_xy(
     factor_hist: Sequence[np.ndarray],
     signs: Sequence[float],
@@ -121,9 +91,11 @@ def stack_realized_xy(
     horizon: int,
     stride: Optional[int] = None,
     group_cap: int = MAX_GROUP,
+    sampling: str = "tails",
+    label: str = "uniform",
     seed: int = 42,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """拼已实现样本。从最近已实现日往回按 stride 抽样；y 是组内收益五档（0–4）。"""
+    """拼已实现样本。从最近已实现日往回按 stride 抽样；y 是该日完整截面上的标签。"""
     close = np.asarray(close_hist, dtype=np.float64)
     mask = np.asarray(mask_hist, dtype=bool)
     step = int(stride) if stride is not None else _day_stride(horizon)
@@ -133,13 +105,11 @@ def stack_realized_xy(
     groups: List[int] = []
     last = int(lookback) - 1
     i = last
-    while i >= 0:
+    while i >= 0 and len(xs) < MAX_GROUPS:
         j = i + int(horizon)
         c0 = close[i]
         c1 = close[j]
-        with np.errstate(invalid="ignore", divide="ignore"):
-            y = c1 / c0 - 1.0
-        y = np.where(np.isfinite(c0) & (c0 > 0) & np.isfinite(c1) & (c1 > 0), y, np.nan)
+        y = price_return(c0, c1)
         uni = mask[i]
         cols = []
         for panel, sign in zip(factor_hist, signs):
@@ -150,7 +120,9 @@ def stack_realized_xy(
         if int(row_ok.sum()) < 8:
             i -= step
             continue
-        xx, yy = _cap_group(x[row_ok], y[row_ok], int(group_cap), rng)
+        xx, yy = _cap_group(
+            x[row_ok], y[row_ok], int(group_cap), rng, mode=sampling, label=label,
+        )
         xs.append(xx)
         ys.append(yy)
         groups.append(int(yy.shape[0]))
@@ -163,10 +135,6 @@ def stack_realized_xy(
             np.empty(0, dtype=np.int32),
         )
     # 近端截面放前面，只留最近 MAX_GROUPS 组
-    if len(xs) > MAX_GROUPS:
-        xs = xs[:MAX_GROUPS]
-        ys = ys[:MAX_GROUPS]
-        groups = groups[:MAX_GROUPS]
     return np.vstack(xs), np.concatenate(ys), np.asarray(groups, dtype=np.int32)
 
 
@@ -174,11 +142,32 @@ def _label_gain(n_grades: int) -> list:
     return [float((1 << i) - 1) for i in range(max(1, int(n_grades)))]
 
 
-def _fit_ranker(lgb, x: np.ndarray, y: np.ndarray, groups: np.ndarray):
+def _score_model(model, rows: np.ndarray) -> np.ndarray:
+    """排序模型返回分数，二分类模型返回进入正类的概率。"""
+    if getattr(model, "_yg_binary", False):
+        proba = model.predict_proba(rows)
+        return np.asarray(proba[:, 1], dtype=np.float64)
+    return np.asarray(model.predict(rows), dtype=np.float64)
+
+
+def _fit_ranker(
+    lgb, x: np.ndarray, y: np.ndarray, groups: np.ndarray, *, n_jobs=4, label_scheme="uniform",
+):
     y = np.asarray(y, dtype=np.int32)
+    if label_scheme == "binary":
+        params = {
+            key: value for key, value in _LGB_RANK_PARAMS.items()
+            if key != "lambdarank_truncation_level"
+        }
+        params["n_jobs"] = n_jobs
+        params["objective"] = "binary"
+        model = lgb.LGBMClassifier(**params)
+        model.fit(x, y)
+        model._yg_binary = True
+        return model
     n_grades = int(y.max()) + 1 if y.size else N_GRADES
     n_grades = max(n_grades, N_GRADES)
-    params = dict(_LGB_RANK_PARAMS)
+    params = dict(_LGB_RANK_PARAMS, n_jobs=n_jobs)
     params["label_gain"] = _label_gain(n_grades)
     try:
         model = lgb.LGBMRanker(objective="lambdarank", **params)
@@ -202,6 +191,7 @@ def combine_scores_lgbm(
     horizon: int,
     min_rows: int = DEFAULT_MIN_ROWS,
     blend: float = DEFAULT_BLEND,
+    rank_options: RankOptions = RankOptions(),
     model: Optional[object] = None,
 ) -> Tuple[np.ndarray, Optional[object]]:
     """LambdaRank 拟合后与等权 z 混合。失败则等权回退。传入 model 则只打分不重训。"""
@@ -228,12 +218,17 @@ def combine_scores_lgbm(
             lookback=lookback,
             horizon=horizon,
             seed=42 + int(lookback) + int(horizon),
+            group_cap=rank_options.limit,
+            sampling=rank_options.sampling,
+            label=rank_options.label,
         )
         need_rows = max(int(min_rows), 80 * len(factor_hist))
         if groups.size < MIN_GROUPS or x.shape[0] < need_rows:
             return eq, None
         try:
-            fitted = _fit_ranker(lgb, x, y, groups)
+            fitted = _fit_ranker(
+                lgb, x, y, groups, n_jobs=rank_options.jobs, label_scheme=rank_options.label,
+            )
         except Exception:
             logger.exception("LightGBM 排序拟合失败，回退等权")
             return eq, None
@@ -247,7 +242,7 @@ def combine_scores_lgbm(
     ok = today_uni & np.all(np.isfinite(z), axis=1)
     if int(ok.sum()) == 0:
         return eq, fitted
-    pred = np.asarray(fitted.predict(z[ok]), dtype=np.float64)
+    pred = _score_model(fitted, z[ok])
     tree[ok] = pred
     tz = cross_section_z(tree, ok)
     b = float(np.clip(blend, 0.0, 1.0))
@@ -303,6 +298,7 @@ class LgbmWeightedTopK(Strategy):
             refit=refit,
             blend=blend,
             smooth=smooth,
+            rank_options=RankOptions.from_args(args),
         )
 
     @classmethod
@@ -315,13 +311,14 @@ class LgbmWeightedTopK(Strategy):
             cli_field("horizon", "LGBM持有期", "int", default=DEFAULT_HORIZON),
             cli_field("refit", "同一模型沿用交易日数", "int", default=DEFAULT_REFIT),
             cli_field("blend", "树分权重", "float", default=DEFAULT_BLEND),
+            *RankOptions.fields(),
             cli_field("smooth", "上期分数平滑", "float", default=DEFAULT_SMOOTH),
         ]
 
     @classmethod
     def panel_kwargs(cls, args) -> dict:
         legs = parse_factor_list(args.factor)
-        return {"factors": [name for name, _sign in legs]}
+        return {"compact": True, "factors": [name for name, _sign in legs]}
 
     @classmethod
     def warmup(cls, args) -> int:
@@ -356,6 +353,7 @@ class LgbmWeightedTopK(Strategy):
         min_rows: int = DEFAULT_MIN_ROWS,
         blend: float = DEFAULT_BLEND,
         smooth: float = DEFAULT_SMOOTH,
+        rank_options: RankOptions = RankOptions(),
     ):
         legs: List[FactorLeg] = []
         for item in factors:
@@ -367,6 +365,7 @@ class LgbmWeightedTopK(Strategy):
         if not legs:
             raise ValueError("lgbm 至少需要一个因子")
         self.legs = legs
+        self.rank_options = rank_options
         self.n = max(1, int(n))
         self.allocator = allocator or EqualWeight()
         self.rebalance = (
@@ -393,8 +392,7 @@ class LgbmWeightedTopK(Strategy):
         return int(t) - int(self._fitted_t) >= int(self.refit)
 
     def _lgbm_score(self, ctx: DayContext) -> np.ndarray:
-        need = self.lookback + self.horizon
-        close = ctx.history("close", need)
+        need, entry_prices = training_window(ctx, self.lookback, self.horizon, refit=self._need_refit(ctx._t))
         mask = ctx.mask_history(need)
         signs = [sign for _, sign in self.legs]
         factor_hist = [ctx.history(name, need) for name, _ in self.legs]
@@ -402,15 +400,18 @@ class LgbmWeightedTopK(Strategy):
         score, fitted = combine_scores_lgbm(
             factor_hist,
             signs,
-            close,
+            entry_prices,
             mask,
             lookback=self.lookback,
             horizon=self.horizon,
             min_rows=self.min_rows,
             blend=self.blend,
+            rank_options=self.rank_options,
             model=reuse,
         )
         if self._need_refit(ctx._t):
+            if fitted is None:
+                ctx.model_fallback = "reuse_previous_model" if self.last_model is not None else "fit_unavailable"
             if fitted is not None:
                 self.last_model = fitted
                 self._fitted_t = int(ctx._t)
@@ -418,12 +419,13 @@ class LgbmWeightedTopK(Strategy):
                 score, _ = combine_scores_lgbm(
                     factor_hist,
                     signs,
-                    close,
+                    entry_prices,
                     mask,
                     lookback=self.lookback,
                     horizon=self.horizon,
                     min_rows=self.min_rows,
                     blend=self.blend,
+                    rank_options=self.rank_options,
                     model=self.last_model,
                 )
         else:
@@ -443,15 +445,9 @@ class LgbmWeightedTopK(Strategy):
 
         values = self._lgbm_score(ctx)
         tradable = ctx.universe() & np.isfinite(values)
-        ranked = np.where(tradable, values, -np.inf)
-        k = int(min(self.n, int(tradable.sum())))
-        if k <= 0:
-            weights = np.zeros(len(ctx.symbols))
-            return self._gate.remember(
-                TargetHoldings.from_array(ctx.asof, ctx.execute_on, ctx.symbols, weights)
-            )
-        pick = np.argpartition(ranked, -k)[-k:]
-        pick = pick[tradable[pick]]
+        pick = top_indices(values, tradable, self.n)
+        if not pick.size:
+            return self._gate.missing(ctx)
         weights = self.allocator.size(ctx, pick)
         return self._gate.remember(
             TargetHoldings.from_array(ctx.asof, ctx.execute_on, ctx.symbols, weights)

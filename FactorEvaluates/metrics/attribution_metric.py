@@ -1,28 +1,26 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""风格收益与因子归因：f_t 以及 β_k f_k。"""
+"""按标准化因子隐含权重分解远期收益。"""
 
 from __future__ import annotations
 
-from typing import Any, Dict, Mapping, Optional, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
 
 from ..base_metric import BaseMetric
 from ..context import BatchEvalContext, EvalContext
-from ..exposure_engine import (
-    NLSIZE_NAME,
-    STYLE_LABELS,
-    ExposureEngine,
-    ExposureMatrix,
-    is_industry_col,
-)
+from RiskModel.exposure import STYLE_LABELS, ExposureMatrix, is_industry_col
+from RiskModel.regression import Design
+from RiskModel.attribution import attribute_signals
+from RiskModel.style_returns import StyleReturnEngine
 from ..field_doc import FieldDoc
 from ..metric_result import MetricResult
 from ..param_spec import HORIZON_PARAM, UNIVERSE_PARAM, ParamSpec
-from ..style_return_engine import StyleReturnEngine
-from ..matrix_utils import nan_cumsum, rolling_nanmean
+
+WEIGHT_PARAM = ParamSpec("style_weighting", "enum", "风格收益回归权重", "market_cap",
+                         choices=("market_cap", "equal"))
 
 MIN_OBS_PARAM = ParamSpec(
     name="min_obs",
@@ -48,25 +46,29 @@ BETA_WINDOW_PARAM = ParamSpec(
 class AttributionMetric(BaseMetric):
     name = "attribution"
     dimension = "风格归因"
-    description = (
-        "同一张 X_T 上，用契约 B 远期收益估风格/行业收益 f_t，再与暴露 β 相乘做归因。"
-        "行业只汇总成一条腿；看亏在风格、行业还是残差 alpha"
-    )
+    description = "用标准化信号的隐含组合权重分解远期收益。累计值包含重叠窗口，不代表净值。"
     cost = "panel"
     produces = ("style_returns",)
-    requires = ("style_betas",)
+    requires = ()
     engine_requires = ("style_exposures",)
 
     def params(self) -> Sequence[ParamSpec]:
-        return (HORIZON_PARAM, UNIVERSE_PARAM, MIN_OBS_PARAM, BETA_WINDOW_PARAM)
+        return (HORIZON_PARAM, UNIVERSE_PARAM, MIN_OBS_PARAM, BETA_WINDOW_PARAM, WEIGHT_PARAM)
 
     def fields(self) -> Sequence[FieldDoc]:
         docs = [
+            FieldDoc("mean_attr_coverage", "样本", "平均归因覆盖率", "共同有效股票数占信号及收益有效股票数的比例"),
+            FieldDoc("mean_attr_count", "样本", "日均覆盖股票数", "同时具有信号、收益和完整模型暴露的股票数"),
+            FieldDoc("cum_attr_style", "风格归因", "累计风格贡献", "仅含风格，不含行业"),
+            FieldDoc("cum_sample_effect", "风格归因", "累计样本差异", "原信号收益减共同样本收益"),
+            FieldDoc("mean_residual", "风格归因", "平均特异贡献", "每个有效评估日的特异贡献均值"),
+            FieldDoc("residual_std", "风格归因", "特异贡献波动", "有效评估日的样本标准差"),
+            FieldDoc("residual_corr", "风格归因", "特异贡献相关性", "特异贡献与原信号收益的相关系数"),
             FieldDoc(
                 "n_days",
                 "样本",
                 "有效天数",
-                "风格收益或因子组合收益非空的交易日数",
+                "共同样本归因有效的交易日数",
             ),
             FieldDoc(
                 "n_styles",
@@ -84,7 +86,7 @@ class AttributionMetric(BaseMetric):
                 "cum_attr_industry",
                 "风格归因",
                 "累计行业归因",
-                "所有行业 β×f 之和的累计；从残差里拆出来的行业腿",
+                "行业净权重乘行业收益后加总",
             ),
             FieldDoc(
                 "horizon",
@@ -101,20 +103,20 @@ class AttributionMetric(BaseMetric):
             FieldDoc(
                 "cum_explained",
                 "风格归因",
-                "累计风格归因",
-                "Σ β_k f_k 之和，因子收益里能用风格解释的部分",
+                "累计模型解释收益",
+                "风格贡献与行业贡献之和",
             ),
             FieldDoc(
                 "cum_residual",
                 "风格归因",
-                "累计残差",
-                "λ − Σβf 之和；持续为负说明纯化后也在亏，不只是风格逆风",
+                "累计特异贡献",
+                "隐含组合权重乘股票特异收益的累计值",
             ),
             FieldDoc(
                 "residual_share",
                 "风格归因",
-                "残差占比",
-                "累计残差 / 累计因子收益；接近 0 说明盈亏主要是风格，接近 1 是残差",
+                "累计未解释收益比率",
+                "累计特异贡献 / 累计因子收益；分母接近零时不稳定，可超过 100%",
             ),
         ]
         for key, label in STYLE_LABELS.items():
@@ -147,203 +149,144 @@ class AttributionMetric(BaseMetric):
                     f"cum_attr_{key}",
                     "风格归因",
                     f"累计归因 {label}",
-                    f"β_{label} × f_{label} 的累计；这个因子因{label}赚或亏了多少",
+                    f"组合暴露 × f_{label} 的累计；这个因子因{label}赚或亏了多少",
                 )
             )
         return tuple(docs)
 
-    def compute_matrix(self, batch_ctx: BatchEvalContext, params: Mapping[str, Any]) -> Dict[str, Any]:
-        x = batch_ctx.intermediates.get("x_t")
-        names = [str(n) for n in (batch_ctx.intermediates.get("x_names") or [])]
-        f = batch_ctx.masked_factors()
+    def compute_matrix(self, batch_ctx: BatchEvalContext, params: Mapping[str, Any]) -> dict:
+        data = batch_ctx.intermediates
+        x = data.get("x_t")
         r = batch_ctx.masked_returns()
-        p = int(f.shape[1])
-        out: Dict[str, np.ndarray] = {
-            "factor_return": np.full(p, np.nan, dtype=np.float64),
-            "explained": np.full(p, np.nan, dtype=np.float64),
-            "residual": np.full(p, np.nan, dtype=np.float64),
-            "attr_industry": np.full(p, np.nan, dtype=np.float64),
-        }
-        for name in names:
-            if _is_style_leg(name):
-                out[f"f_{name}"] = np.full(p, np.nan, dtype=np.float64)
-                out[f"attr_{name}"] = np.full(p, np.nan, dtype=np.float64)
-        if x is None or r is None or not names:
-            return out
-        min_obs = int(params.get("min_obs", batch_ctx.min_obs))
-        beta, _resid = ExposureEngine.regress_matrix_day(f, x, min_obs=min_obs)
-        engine = StyleReturnEngine(min_obs=min_obs)
-        ft = engine.estimate_day(x, r, min_obs=min_obs)
-        lam = engine.factor_return_day(f, r, min_obs=min_obs)
-        out["factor_return"] = lam
-        style_parts = []
-        industry_parts = []
-        for i, name in enumerate(names):
-            if i >= ft.size or i >= beta.shape[0] or name == "intercept":
-                continue
-            contrib = beta[i] * ft[i]
-            if is_industry_col(name):
-                industry_parts.append(contrib)
-            else:
-                out[f"f_{name}"] = np.full(p, ft[i], dtype=np.float64)
-                out[f"attr_{name}"] = contrib
-                style_parts.append(contrib)
-        all_parts = style_parts + industry_parts
-        if all_parts:
-            out["explained"] = _nansum_mincount(all_parts)
-        if industry_parts:
-            out["attr_industry"] = _nansum_mincount(industry_parts)
-        out["residual"] = lam - out["explained"]
-        return out
+        if x is None or r is None:
+            return {}
+        design = x if isinstance(x, Design) else Design(x)
+        weights = data.get("market_weights")
+        if batch_ctx.mask is not None and len(design.x) != len(r):
+            design = design.take(batch_ctx.mask)
+            if weights is not None:
+                weights = weights[batch_ctx.mask]
+        return _day(design, data["x_names"], batch_ctx.masked_factors(), r, params,
+                    weights, data.get("market_fit"))
 
-    def compute_crossday(
-        self, arrays: Mapping[str, Any], params: Mapping[str, Any]
-    ) -> Dict[str, Any]:
+    def compute_crossday(self, arrays, params):
+        if "covered_return" not in arrays:
+            return {}
         window = int(params.get("beta_window", 20))
-        produced: Dict[str, Any] = {}
-        for src, dest in (
-            ("factor_return", "cum_factor"),
-            ("explained", "cum_explained"),
-            ("residual", "cum_residual"),
-            ("attr_industry", "cum_attr_industry"),
-        ):
-            arr = arrays.get(src)
-            if arr is not None:
-                produced[dest] = nan_cumsum(np.asarray(arr, dtype=np.float64))
-        for key, arr in arrays.items():
-            if _leg_from_key(key, "attr_"):
-                produced[f"cum_{key}"] = nan_cumsum(np.asarray(arr, dtype=np.float64))
-            if _leg_from_key(key, "f_"):
-                values = np.asarray(arr, dtype=np.float64)
-                produced[f"ma_{key}"] = rolling_nanmean(values, window)
-                produced[f"cum_{key}"] = nan_cumsum(values)
-        return produced
+        valid = np.isfinite(arrays["covered_return"])
+        out = {}
+        for key, values in arrays.items():
+            if key in CUMULATIVE or key in STYLE_LEGS:
+                name = CUMULATIVE.get(key, f"cum_{key}")
+                out[name] = _cumulative(np.where(valid, values, np.nan))
+            elif key in MARKET_KEYS:
+                frame = pd.DataFrame(values)
+                out[f"ma_{key}"] = frame.rolling(window, min_periods=window).mean().to_numpy()
+                out[f"cum_{key}"] = _cumulative(values)
+        return out
 
     def compute(self, ctx: EvalContext, params: Mapping[str, Any]) -> MetricResult:
         exposures = ctx.intermediates.get("style_exposures")
-        betas = ctx.intermediates.get("style_betas")
         if not isinstance(exposures, ExposureMatrix):
             raise ValueError("attribution 需要 style_exposures")
-        if not isinstance(betas, pd.DataFrame):
-            raise ValueError("attribution 需要 style_betas，请先运行 exposure")
-        min_obs = int(params.get("min_obs", 20))
-        window = int(params.get("beta_window", 20))
-        engine = StyleReturnEngine(min_obs=min_obs)
-        returns = ctx.masked_fwd_ret()
-        factors = engine.estimate(
-            returns, exposures, mask=ctx.universe_mask, min_obs=min_obs
-        )
-        lam = engine.factor_return(
-            ctx.masked_factor(), returns, mask=ctx.universe_mask, min_obs=min_obs
-        )
-        ctx.intermediates["style_returns"] = factors
-        aligned_beta = betas.reindex(index=factors.index)
-        all_cols = [c for c in factors.columns if c != "intercept" and c in aligned_beta.columns]
-        style_cols = [c for c in all_cols if not is_industry_col(c)]
-        industry_cols = [c for c in all_cols if is_industry_col(c)]
-        series: dict[str, pd.Series] = {
-            "factor_return": lam.reindex(factors.index),
+        signal = ctx.masked_factor()
+        index = pd.Index(pd.to_datetime(signal.index).strftime("%Y-%m-%d"))
+        model = exposures.align(index, signal.columns)
+        names = ["intercept", *model.names]
+        r = ctx.masked_fwd_ret().to_numpy(dtype=float)
+        y = signal.to_numpy(dtype=float)
+        weights = model.weights.to_numpy() if model.weights is not None else None
+        engine = _engine(params)
+        records, fits = [], []
+        for i, design in enumerate(model.designs()):
+            w = None if weights is None else weights[i]
+            fit = engine.fit_day(design, r[i], w)
+            fits.append(fit.coefficients)
+            row = _day(design, names, y[i, :, None], r[i], params, w, fit)
+            records.append({k: v[0] for k, v in row.items()})
+        ctx.intermediates["style_returns"] = pd.DataFrame(fits, index=index, columns=names)
+        frame = pd.DataFrame(records, index=index)
+        arrays = {k: frame[[k]].to_numpy() for k in frame}
+        arrays.update(self.compute_crossday(arrays, params))
+        series = {k: pd.Series(a[:, 0], index=index) for k, a in arrays.items()}
+        valid = frame["covered_return"].notna()
+        clean = frame.loc[valid]
+        styles = [c for c in model.names if not is_industry_col(c)]
+        scalars = {
+            "n_days": int(valid.sum()), "n_styles": len(styles),
+            "n_industries": len(model.names) - len(styles), "horizon": ctx.horizon,
+            "beta_window": int(params.get("beta_window", 20)),
+            "style_weighting": engine.weighting,
+            "mean_attr_coverage": frame.attr_coverage.mean(),
+            "mean_attr_count": frame.attr_count.mean(),
+            "residual_std": clean.residual.std(),
+            "residual_corr": (clean.residual.corr(clean.factor_return)
+                              if clean.residual.std() > 0 and clean.factor_return.std() > 0 else np.nan),
         }
-        attr_parts = []
-        industry_parts = []
-        for col in all_cols:
-            f_s = pd.to_numeric(factors[col], errors="coerce")
-            b_s = pd.to_numeric(aligned_beta[col], errors="coerce")
-            attr = b_s * f_s
-            attr_parts.append(attr)
-            rolled = f_s.rolling(window=window, min_periods=window).mean()
-            if is_industry_col(col):
-                industry_parts.append(attr)
-            else:
-                series[f"f_{col}"] = f_s
-                series[f"ma_f_{col}"] = rolled
-                series[f"cum_f_{col}"] = pd.Series(
-                    nan_cumsum(f_s.to_numpy(dtype=np.float64)),
-                    index=f_s.index,
-                )
-                series[f"attr_{col}"] = attr
-                series[f"cum_attr_{col}"] = attr.cumsum()
-        if attr_parts:
-            explained = pd.concat(attr_parts, axis=1).sum(axis=1, min_count=1)
-        else:
-            explained = pd.Series(np.nan, index=factors.index)
-        if industry_parts:
-            industry_attr = pd.concat(industry_parts, axis=1).sum(axis=1, min_count=1)
-        else:
-            industry_attr = pd.Series(np.nan, index=factors.index)
-        series["attr_industry"] = industry_attr
-        series["cum_attr_industry"] = industry_attr.cumsum()
-        residual = series["factor_return"] - explained
-        series["explained"] = explained
-        series["residual"] = residual
-        series["cum_factor"] = series["factor_return"].cumsum()
-        series["cum_explained"] = explained.cumsum()
-        series["cum_residual"] = residual.cumsum()
-
-        scalars: dict[str, Any] = {
-            "n_days": int(factors.dropna(how="all").shape[0]),
-            "n_styles": len(style_cols),
-            "n_industries": len(industry_cols),
-            "horizon": ctx.horizon,
-            "beta_window": window,
-        }
-        for key, cum_name in (
-            ("factor_return", "cum_factor"),
-            ("explained", "cum_explained"),
-            ("residual", "cum_residual"),
-        ):
-            clean = series[key].dropna()
-            scalars[f"mean_{key}"] = float(clean.mean()) if len(clean) else float("nan")
-            scalars[cum_name] = float(clean.sum()) if len(clean) else float("nan")
-        cum_f = scalars["cum_factor"]
-        cum_r = scalars["cum_residual"]
-        if np.isfinite(cum_f) and abs(cum_f) > 1e-12:
-            scalars["residual_share"] = float(cum_r / cum_f)
-        else:
-            scalars["residual_share"] = float("nan")
-
-        for col in style_cols:
-            f_clean = series[f"f_{col}"].dropna()
-            ma_clean = series[f"ma_f_{col}"].dropna()
-            attr_clean = series[f"attr_{col}"].dropna()
-            scalars[f"mean_f_{col}"] = float(f_clean.mean()) if len(f_clean) else float("nan")
-            scalars[f"cum_f_{col}"] = float(f_clean.sum()) if len(f_clean) else float("nan")
-            scalars[f"ma_last_f_{col}"] = (
-                float(ma_clean.iloc[-1]) if len(ma_clean) else float("nan")
-            )
-            scalars[f"mean_attr_{col}"] = (
-                float(attr_clean.mean()) if len(attr_clean) else float("nan")
-            )
-            scalars[f"cum_attr_{col}"] = (
-                float(attr_clean.sum()) if len(attr_clean) else float("nan")
-            )
-        ind_clean = industry_attr.dropna()
-        scalars["mean_attr_industry"] = (
-            float(ind_clean.mean()) if len(ind_clean) else float("nan")
-        )
-        scalars["cum_attr_industry"] = (
-            float(ind_clean.sum()) if len(ind_clean) else float("nan")
-        )
+        for key in CUMULATIVE.keys() | (STYLE_LEGS & set(frame)):
+            scalars[f"mean_{key}"] = clean[key].mean()
+            scalars[CUMULATIVE.get(key, f"cum_{key}")] = clean[key].sum(min_count=1)
+        total = scalars["cum_factor"]
+        scalars["residual_share"] = scalars["cum_residual"] / total if abs(total) > 1e-12 else np.nan
+        for col in styles:
+            f = series[f"f_{col}"]
+            ma = series[f"ma_f_{col}"].dropna()
+            scalars[f"mean_f_{col}"] = f.mean()
+            scalars[f"cum_f_{col}"] = f.sum(min_count=1)
+            scalars[f"ma_last_f_{col}"] = ma.iloc[-1] if len(ma) else np.nan
         return MetricResult(scalars=scalars, series=series)
 
 
-def _is_style_leg(name: str) -> bool:
-    return bool(name) and name != "intercept" and not is_industry_col(name)
+CUMULATIVE = {
+    "factor_return": "cum_factor", "explained": "cum_explained",
+    "residual": "cum_residual", "attr_industry": "cum_attr_industry",
+    "sample_effect": "cum_sample_effect", "attr_style": "cum_attr_style",
+}
+STYLE_LEGS = {f"attr_{name}" for name in STYLE_LABELS}
+MARKET_KEYS = {f"f_{name}" for name in STYLE_LABELS}
 
 
-def _leg_from_key(key: str, prefix: str) -> Optional[str]:
-    if not key.startswith(prefix):
-        return None
-    name = key[len(prefix):]
-    if not _is_style_leg(name):
-        return None
-    if name in STYLE_LABELS or name.startswith("style_") or name == NLSIZE_NAME:
-        return name
-    return None
+def _cumulative(values):
+    ok = np.isfinite(values)
+    return np.where(ok, np.nancumsum(values, axis=0, dtype=np.float64), np.nan)
 
 
-def _nansum_mincount(parts: Sequence[np.ndarray]) -> np.ndarray:
-    stacked = np.vstack([np.asarray(item, dtype=np.float64) for item in parts])
-    total = np.nansum(stacked, axis=0)
-    count = np.isfinite(stacked).sum(axis=0)
-    return np.where(count > 0, total, np.nan)
+def _engine(params):
+    floor = int(params.get("model_min_obs", params.get("min_obs", 20)))
+    return StyleReturnEngine(floor, params.get("style_weighting", "market_cap"))
+
+
+def _day(design, names, signals, returns, params, weights=None, fit=None):
+    if fit is None:
+        engine = _engine(params)
+        fit = engine.fit_day(design, returns, weights)
+    floor = int(params.get("model_min_obs", params.get("min_obs", 20)))
+    raw, parts, count, coverage = attribute_signals(design, returns, signals, fit, floor)
+    out = {
+        "factor_return": raw, "covered_return": parts.total,
+        "sample_effect": raw - parts.total, "residual": parts.specific,
+        "attr_count": count, "attr_coverage": coverage, "attr_error": parts.error,
+    }
+    style = np.zeros_like(raw)
+    industry = np.zeros_like(raw)
+    for i, name in enumerate(names):
+        if name == "intercept":
+            continue
+        if is_industry_col(name):
+            industry += parts.contributions[i]
+        else:
+            key = f"attr_{name}"
+            out[key] = parts.contributions[i]
+            style += out[key]
+    out["attr_industry"] = np.where(np.isfinite(parts.total), industry, np.nan)
+    out["attr_style"] = np.where(np.isfinite(parts.total), style, np.nan)
+    out["explained"] = out["attr_style"] + out["attr_industry"]
+    out.update({key: np.full(raw.shape, value) for key, value in market_values(names, fit).items()})
+    return out
+
+
+def market_values(names, fit):
+    values = {f"f_{k}": fit.coefficients[i] for i, k in enumerate(names)
+              if k != "intercept" and not is_industry_col(k)}
+    values.update(model_rank=fit.rank, model_count=fit.count, model_columns=fit.columns)
+    return values

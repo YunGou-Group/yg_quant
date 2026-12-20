@@ -19,6 +19,8 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from DataStore.returns import training_window, price_return
+
 from StrategyEngine.context import DayContext
 from StrategyEngine.holdings import TargetHoldings
 from StrategyEngine.strategy import cli_field, n_field, rebalance_field
@@ -28,6 +30,7 @@ from Strategies._style_neutralize import (
     neutralize_scores,
     size_nlsize_expo_on_store,
 )
+from Strategies._rank_sampling import RankOptions
 from Strategies.lgbm import (
     DEFAULT_HORIZON,
     DEFAULT_LOOKBACK,
@@ -40,6 +43,7 @@ from Strategies.lgbm import (
     _cap_group,
     _day_stride,
     _fit_ranker,
+    _score_model,
     _try_lightgbm,
 )
 from Strategies.lgbm_sn import DEFAULT_BLEND, DEFAULT_SMOOTH, LgbmSizeNlTopK
@@ -81,6 +85,8 @@ def stack_snp_xy(
     n_buckets: int = DEFAULT_BUCKETS,
     stride: Optional[int] = None,
     group_cap: int = MAX_GROUP,
+    sampling: str = "tails",
+    label: str = "uniform",
     seed: int = 42,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """已实现样本：y 为 Size+NLSIZE 残差收益；每个交易日按市值分位拆成多个 LambdaRank 组。"""
@@ -107,9 +113,7 @@ def stack_snp_xy(
         j = i + int(horizon)
         c0 = close[i]
         c1 = close[j]
-        with np.errstate(invalid="ignore", divide="ignore"):
-            y_raw = c1 / c0 - 1.0
-        y_raw = np.where(np.isfinite(c0) & (c0 > 0) & np.isfinite(c1) & (c1 > 0), y_raw, np.nan)
+        y_raw = price_return(c0, c1)
         uni = mask[i]
         y = neutralize_scores(y_raw, expo[i], uni)
         buckets = _size_buckets(expo[i, :, 0], uni, n_b)
@@ -124,7 +128,9 @@ def stack_snp_xy(
             sel = row_ok & (buckets == b)
             if int(sel.sum()) < MIN_BUCKET:
                 continue
-            xx, yy = _cap_group(x[sel], y[sel], int(group_cap), rng)
+            xx, yy = _cap_group(
+                x[sel], y[sel], int(group_cap), rng, mode=sampling, label=label,
+            )
             xs.append(xx)
             ys.append(yy)
             groups.append(int(yy.shape[0]))
@@ -156,6 +162,7 @@ def combine_scores_lgbm_snp(
     n_buckets: int = DEFAULT_BUCKETS,
     min_rows: int = DEFAULT_MIN_ROWS,
     blend: float = DEFAULT_BLEND,
+    rank_options: RankOptions = RankOptions(),
     model: Optional[object] = None,
 ) -> Tuple[np.ndarray, Optional[object]]:
     """残差标签 + 市值分层 LambdaRank；失败则等权回退。传入 model 则只打分不重训。"""
@@ -182,6 +189,9 @@ def combine_scores_lgbm_snp(
             lookback=lookback,
             horizon=horizon,
             n_buckets=n_buckets,
+            group_cap=rank_options.limit,
+            sampling=rank_options.sampling,
+            label=rank_options.label,
             seed=42 + int(lookback) + int(horizon) + int(n_buckets),
         )
         need_rows = max(int(min_rows), 80 * len(factor_hist))
@@ -189,7 +199,9 @@ def combine_scores_lgbm_snp(
         if groups.size < min_g or x.shape[0] < need_rows:
             return eq, None
         try:
-            fitted = _fit_ranker(lgb, x, y, groups)
+            fitted = _fit_ranker(
+                lgb, x, y, groups, n_jobs=rank_options.jobs, label_scheme=rank_options.label,
+            )
         except Exception:
             return eq, None
 
@@ -202,7 +214,7 @@ def combine_scores_lgbm_snp(
     ok = today_uni & np.all(np.isfinite(z), axis=1)
     if int(ok.sum()) == 0:
         return eq, fitted
-    pred = np.asarray(fitted.predict(z[ok]), dtype=np.float64)
+    pred = _score_model(fitted, z[ok])
     tree[ok] = pred
     tz = cross_section_z(tree, ok)
     b = float(np.clip(blend, 0.0, 1.0))
@@ -299,6 +311,7 @@ class LgbmSnPathTopK(LgbmSizeNlTopK):
             cli_field("lookback", "LGBM回看天数", "int", default=DEFAULT_LOOKBACK),
             cli_field("horizon", "LGBM持有期", "int", default=DEFAULT_HORIZON),
             cli_field("refit", "同一模型沿用交易日数", "int", default=DEFAULT_REFIT),
+            *RankOptions.fields(),
             cli_field("blend", "树分权重", "float", default=DEFAULT_BLEND),
             cli_field("smooth", "上期分数平滑", "float", default=DEFAULT_SMOOTH),
             cli_field("n_buckets", "市值分层组数", "int", default=DEFAULT_BUCKETS),
@@ -336,8 +349,7 @@ class LgbmSnPathTopK(LgbmSizeNlTopK):
         self.max_size_abs = max(0.0, float(max_size_abs))
 
     def _lgbm_score(self, ctx: DayContext) -> np.ndarray:
-        need = self.lookback + self.horizon
-        close = ctx.history("close", need)
+        need, entry_prices = training_window(ctx, self.lookback, self.horizon, refit=self._need_refit(ctx._t))
         t0, t1 = ctx.window_bounds(need)
         mask = ctx.mask_history(need)
         signs = [sign for _, sign in self.legs]
@@ -357,7 +369,7 @@ class LgbmSnPathTopK(LgbmSizeNlTopK):
         score, fitted = combine_scores_lgbm_snp(
             factor_hist,
             signs,
-            close,
+            entry_prices,
             mask,
             expo,
             lookback=self.lookback,
@@ -365,9 +377,12 @@ class LgbmSnPathTopK(LgbmSizeNlTopK):
             n_buckets=self.n_buckets,
             min_rows=self.min_rows,
             blend=self.blend,
+            rank_options=self.rank_options,
             model=reuse,
         )
         if self._need_refit(ctx._t):
+            if fitted is None:
+                ctx.model_fallback = "reuse_previous_model" if self.last_model is not None else "fit_unavailable"
             if fitted is not None:
                 self.last_model = fitted
                 self._fitted_t = int(ctx._t)
@@ -375,7 +390,7 @@ class LgbmSnPathTopK(LgbmSizeNlTopK):
                 score, _ = combine_scores_lgbm_snp(
                     factor_hist,
                     signs,
-                    close,
+                    entry_prices,
                     mask,
                     expo,
                     lookback=self.lookback,
@@ -383,6 +398,7 @@ class LgbmSnPathTopK(LgbmSizeNlTopK):
                     n_buckets=self.n_buckets,
                     min_rows=self.min_rows,
                     blend=self.blend,
+                    rank_options=self.rank_options,
                     model=self.last_model,
                 )
         else:
@@ -405,10 +421,7 @@ class LgbmSnPathTopK(LgbmSizeNlTopK):
         ranked = np.where(tradable, values, -np.inf)
         k = int(min(self.n, int(tradable.sum())))
         if k <= 0:
-            weights = np.zeros(len(ctx.symbols))
-            return self._gate.remember(
-                TargetHoldings.from_array(ctx.asof, ctx.execute_on, ctx.symbols, weights)
-            )
+            return self._gate.missing(ctx)
         pick = np.argpartition(ranked, -k)[-k:]
         pick = pick[tradable[pick]]
         if self.max_size_abs > 0:

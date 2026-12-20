@@ -178,7 +178,7 @@ def sanitize_market_bars(
             int(MAX_ADJ_STEP),
         )
     if n_limit:
-        logger.info("行情预处理：按板块规则补齐 %s 行缺失涨跌停", n_limit)
+        logger.debug("行情预处理：按板块规则补齐 %s 个涨跌停字段", n_limit)
     return out
 
 

@@ -8,6 +8,8 @@ from typing import List, Sequence, Tuple
 
 import numpy as np
 
+from FactorPreprocess.cs import zscore as cross_section_z
+
 FactorLeg = Tuple[str, float]
 
 DEFAULT_LOOKBACK = 60
@@ -42,25 +44,6 @@ def parse_factor_list(text: str) -> List[FactorLeg]:
     return legs
 
 
-def cross_section_z(values: np.ndarray, mask: np.ndarray) -> np.ndarray:
-    """在 mask 有效样本上做截面 z-score；无效处置 NaN。"""
-    out = np.full(values.shape, np.nan, dtype=np.float64)
-    sel = np.asarray(mask, dtype=bool) & np.isfinite(values)
-    n = int(sel.sum())
-    if n < 2:
-        if n == 1:
-            out[sel] = 0.0
-        return out
-    x = values[sel]
-    mu = float(x.mean())
-    sd = float(x.std(ddof=0))
-    if sd < 1e-12:
-        out[sel] = 0.0
-    else:
-        out[sel] = (x - mu) / sd
-    return out
-
-
 def equal_weight_scores(
     panels: Sequence[np.ndarray],
     signs: Sequence[float],
@@ -69,14 +52,23 @@ def equal_weight_scores(
     """各因子截面 z 后等权 nanmean。"""
     if not panels:
         return np.full(universe.shape, np.nan, dtype=np.float64)
-    zs = []
+    count = np.zeros(universe.shape, dtype=np.int32)
+    total = np.zeros(universe.shape, dtype=np.float64)
     for panel, sign in zip(panels, signs):
-        raw = np.asarray(panel, dtype=np.float64) * float(sign)
-        zs.append(cross_section_z(raw, universe))
-    stacked = np.vstack(zs)
-    count = np.sum(np.isfinite(stacked), axis=0)
-    total = np.nansum(np.where(np.isfinite(stacked), stacked, 0.0), axis=0)
+        z = cross_section_z(np.asarray(panel, dtype=np.float64) * float(sign), universe)
+        valid = np.isfinite(z)
+        count += valid
+        np.add(total, z, where=valid, out=total)
     score = np.full(universe.shape, np.nan, dtype=np.float64)
     ok = count > 0
     score[ok] = total[ok] / count[ok]
     return score
+
+
+def top_indices(values, eligible, count):
+    """Select within the day's eligible symbols, independent of never-eligible columns."""
+    candidates = np.flatnonzero(eligible)
+    k = min(count, len(candidates))
+    if k <= 0:
+        return candidates[:0]
+    return candidates[np.argpartition(values[candidates], -k)[-k:]]

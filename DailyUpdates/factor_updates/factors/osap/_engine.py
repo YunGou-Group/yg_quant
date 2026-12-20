@@ -10,9 +10,9 @@ from typing import Dict, Optional
 import numpy as np
 import pandas as pd
 
-from DailyUpdates.factor_updates.day_runtime import roll
-
 from DailyUpdates.factor_updates.base_factor import BaseFactor
+from DailyUpdates.factor_updates.cache import register_cleanup
+from DailyUpdates.factor_updates.day_runtime import roll
 from DailyUpdates.factor_updates.factors._shared_panel import (
     stock_frame,
     to_wide,
@@ -47,6 +47,12 @@ from ._statements import prepare_panel
 
 _ACCT: Dict[tuple, tuple] = {}
 _PX: Dict[int, tuple] = {}
+
+@register_cleanup
+def clear_engine_cache() -> None:
+    _ACCT.clear()
+    _PX.clear()
+
 
 _DIRECT = {
     "accruals",
@@ -100,14 +106,15 @@ def extract_acct(
     start_date: Optional[str] = None,
     statements: Optional[dict] = None,
     industry: Optional[pd.DataFrame] = None,
+    *, as_panel: bool = False,
 ) -> pd.DataFrame:
     frame = stock_frame(data)
     template = _calendar(frame)
     if template is None:
-        return _empty_long()
+        return pd.DataFrame() if as_panel else _empty_long()
     signals = _signals(data, statements, industry)
     wide = _acct_wide(signals, frame, template, key)
-    return wide_to_long(wide, start_date)
+    return wide if as_panel else wide_to_long(wide, start_date)
 
 
 def extract_price(
@@ -116,18 +123,19 @@ def extract_price(
     start_date: Optional[str] = None,
     industry: Optional[pd.DataFrame] = None,
     list_dates: Optional[pd.Series] = None,
+    *, as_panel: bool = False,
 ) -> pd.DataFrame:
     frame = stock_frame(data)
     template = _calendar(frame)
     if template is None:
-        return _empty_long()
+        return pd.DataFrame() if as_panel else _empty_long()
     if key == "ind_mom" and industry is None:
         industry = load_industry()
     if key == "firm_age" and list_dates is None:
         list_dates = load_list_dates()
     bundle = _price_bundle(data, frame)
     wide = _price_wide(bundle, template, key, industry, list_dates)
-    return wide_to_long(wide, start_date)
+    return wide if as_panel else wide_to_long(wide, start_date)
 
 
 def _calendar(frame: pd.DataFrame) -> Optional[pd.DataFrame]:
@@ -143,16 +151,16 @@ def _signals(
     industry: Optional[pd.DataFrame],
 ) -> pd.DataFrame:
     token = id(statements) if statements is not None else None
-    key = (id(data), token)
+    key = (id(data), token, id(industry))
     hit = _ACCT.get(key)
-    if hit is not None and hit[0]() is data:
+    if hit is not None and hit[0]() is data and hit[2] is statements and hit[3] is industry:
         return hit[1]
     raw = statements if statements is not None else load_statements()
     members = industry if industry is not None else load_industry()
     panel = prepare_panel(raw or {})
     signals = signal_frame(panel, members)
     _ACCT.clear()
-    _ACCT[key] = (weakref.ref(data), signals)
+    _ACCT[key] = (weakref.ref(data), signals, statements, industry)
     return signals
 
 
@@ -564,6 +572,11 @@ def _make(factor_name, key, desc, lookback, deps, extract):
         stage = "candidate"
         lookback_days = int(lookback)
         _key = key
+
+        cache_group = "osap"
+
+        def calculate_panel(self, data: pd.DataFrame) -> pd.DataFrame:
+            return extract(data, self._key, as_panel=True)
 
         def calculate(self, data, start_date=None):
             return extract(data, self._key, start_date=start_date)

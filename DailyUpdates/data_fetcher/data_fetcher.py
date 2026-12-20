@@ -4,6 +4,8 @@
 
 from functools import lru_cache
 from typing import Dict, Optional, Type
+import logging
+import time
 import importlib
 import inspect
 from pathlib import Path
@@ -11,6 +13,56 @@ from pathlib import Path
 import pandas as pd
 
 from DailyUpdates.data_fetcher.data_source_base import DataSourceBase
+
+logger = logging.getLogger(__name__)
+
+
+class MarketDayUnavailable(RuntimeError):
+    """可重试的数据集在指定交易日仍然不可用。"""
+
+
+def _fetch_session(fetch, name, config, day):
+    """对已确认的开市日按数据集重试。空表和网络异常共用 61 次机会。"""
+    from .data_sources.tushare_data_source import _is_non_retryable_tushare_error
+
+    historical = pd.Timestamp(day).date() < pd.Timestamp.today().date()
+    cfg = dict(config, _single_attempt=True)
+    for attempt in range(1, 62):
+        try:
+            frame = fetch(cfg, day, day)
+        except Exception as exc:
+            if (isinstance(exc, (ValueError, TypeError, KeyError))
+                    or _is_non_retryable_tushare_error(exc) or "截断" in str(exc)):
+                raise
+            reason = type(exc).__name__
+            if attempt == 61:
+                raise MarketDayUnavailable(f"{day} {name} 61 次请求仍失败，{reason}") from exc
+        else:
+            if frame is None or frame.empty:
+                if config.get("optional") or not historical:
+                    return pd.DataFrame()
+                reason = "历史空表"
+            else:
+                if not {"trade_date", "ts_code"}.issubset(frame.columns):
+                    raise ValueError(f"{day} {name} 缺少主键字段")
+                dates = frame["trade_date"].astype(str).str.replace("-", "", regex=False).str[:8]
+                codes = frame["ts_code"]
+                if not dates.eq(str(day).replace("-", "")).all():
+                    reason = "返回了其他日期"
+                elif codes.isna().any() or codes.astype(str).str.strip().eq("").any() or codes.duplicated().any():
+                    reason = "股票代码缺失或重复"
+                elif name == "daily" and "close" in config.get("fields", ()) and (
+                    "close" not in frame or not pd.to_numeric(frame.close, errors="coerce").gt(0).any()
+                ):
+                    reason = "无有效收盘价"
+                else:
+                    return frame
+        if attempt in (1, 10, 30, 60):
+            logger.warning("%s %s %s，第 %d/61 次请求失败", day, name, reason, attempt)
+        if attempt < 61:
+            time.sleep(1)
+    raise MarketDayUnavailable(f"{day} {name} 61 次请求仍失败，{reason}")
+
 
 _SIDECAR_TYPES = {
     "industry",
@@ -108,37 +160,38 @@ class DataFetcher:
         return self._create_data_source_and_fetch(config, start_date, end_date)
 
     def fetch_market_datasets(
-        self, dataset_config: Dict, start_date: str, end_date: str
+        self, dataset_config: Dict, start_date: str, end_date: str, *, expected_session=False
     ) -> Dict[str, pd.DataFrame]:
-        """拉取行情配置对应的原始表。必填为空则拒绝。"""
-        print(f"拉取日期范围 {start_date} 到 {end_date} 的行情数据集...")
-        if start_date == end_date:
-            print(f"增量更新模式：日期 {start_date}")
-        else:
-            print(f"新因子安装模式：日期范围 {start_date} 到 {end_date}")
-
+        """仅在按交易所日历调度单个交易日时重试空表，避免回填区间中的节假日。"""
         dataset_dfs: Dict[str, pd.DataFrame] = {}
         empty_required = []
         for dataset_name, config in dataset_config.items():
             if config.get("data_type") in _SIDECAR_TYPES:
                 print(f"跳过 sidecar 数据集（非行情路径）: {dataset_name}")
                 continue
-            print(f"拉取数据集: {dataset_name}")
+            logger.debug(f"拉取数据集: {dataset_name}")
             try:
-                df = self._create_data_source_and_fetch(config, start_date, end_date)
+                if expected_session and config.get("data_source", "Tushare") == "Tushare":
+                    df = _fetch_session(self._create_data_source_and_fetch, dataset_name, config, start_date)
+                    if df.empty and not config.get("optional"):
+                        return {}
+                else:
+                    df = self._create_data_source_and_fetch(config, start_date, end_date)
+            except MarketDayUnavailable:
+                raise
             except Exception as exc:
                 raise RuntimeError(
                     f"数据集 {dataset_name} 在 {start_date} ~ {end_date} 拉取失败: {exc}"
                 ) from exc
             if df is None or df.empty:
                 if config.get("optional"):
-                    print(f"可选数据集 {dataset_name} 在 {start_date} ~ {end_date} 没有数据，跳过")
+                    logger.debug(f"可选数据集 {dataset_name} 在 {start_date} ~ {end_date} 没有数据，跳过")
                     continue
                 print(f"数据集 {dataset_name} 在日期范围 {start_date} 到 {end_date} 没有数据")
                 empty_required.append(dataset_name)
                 continue
             dataset_dfs[dataset_name] = df
-            print(f"数据集 {dataset_name} 获取到 {len(df)} 条记录")
+            logger.debug(f"数据集 {dataset_name} 获取到 {len(df)} 条记录")
 
         if empty_required:
             if daily_bars_unready(dataset_config, empty_required):

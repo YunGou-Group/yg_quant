@@ -5,12 +5,14 @@
 from __future__ import annotations
 
 import threading
+import weakref
 from typing import Dict, Optional
 
 import numpy as np
 import pandas as pd
 from numba import njit
 
+from DailyUpdates.factor_updates.cache import PanelCache, register_cleanup
 from DailyUpdates.factor_updates.day_runtime import as_fast_frame
 
 from . import _panel as panel
@@ -154,8 +156,9 @@ class PriceEngine:
         )
         self.ret = self.close.pct_change()
         self._memo_lock = threading.RLock()
-        self._factor_memo: Dict[str, pd.DataFrame] = {}
-        self._op_memo: Dict[tuple, pd.DataFrame] = {}
+        self._factor_memo = PanelCache()
+        self._op_memo = PanelCache()
+        self._op_sources = weakref.WeakValueDictionary()
         prev = self.close.shift(1)
         self.tr = self._wrap(
             np.nanmax(
@@ -181,14 +184,16 @@ class PriceEngine:
         key = (kind, id(source), int(window))
         with self._memo_lock:
             hit = self._op_memo.get(key)
-            if hit is not None:
+            # 中间宽表被淘汰后，其 id 可能被其它输入复用。
+            if hit is not None and self._op_sources.get(key) is source:
                 return hit
         value = fn()
         with self._memo_lock:
             cached = self._op_memo.get(key)
-            if cached is not None:
+            if cached is not None and self._op_sources.get(key) is source:
                 return cached
             self._op_memo[key] = value
+            self._op_sources[key] = source
             return value
 
     def _result(self, key: str) -> pd.DataFrame:
@@ -830,6 +835,12 @@ class PriceEngine:
         return self._std(self.close, 20)
 
 
+@register_cleanup
+def clear_engine_cache() -> None:
+    with _LOCK:
+        _CACHE.clear()
+
+
 def get_price_engine(data: pd.DataFrame) -> PriceEngine:
     key = id(data)
     with _LOCK:
@@ -842,7 +853,7 @@ def get_price_engine(data: pd.DataFrame) -> PriceEngine:
 
 
 def extract_price(
-    data: pd.DataFrame, key: str, start_date: Optional[str] = None
+    data: pd.DataFrame, key: str, start_date: Optional[str] = None, *, as_panel: bool = False
 ) -> pd.DataFrame:
     wide = get_price_engine(data).compute(key)
-    return panel.wide_to_long(wide, start_date=start_date)
+    return wide if as_panel else panel.wide_to_long(wide, start_date=start_date)

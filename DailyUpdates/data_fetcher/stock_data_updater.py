@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import datetime
-import gc
 import os
 import sys
 from pathlib import Path
@@ -22,13 +21,12 @@ from yg_quant_repo import default_db_path, ensure_repo_root
 
 ensure_repo_root()
 
-import numpy as np
 import pandas as pd
 import tushare as ts
 from loguru import logger
 from tqdm import tqdm
 
-from DailyUpdates.data_fetcher.data_fetcher import DataFetcher, market_uses_range_window
+from DailyUpdates.data_fetcher.data_fetcher import DataFetcher, MarketDayUnavailable, market_uses_range_window
 from DailyUpdates.data_fetcher.data_processor import DataProcessor
 from DailyUpdates.data_fetcher.preprocessing.market_bars import load_prev_adj
 from DailyUpdates.data_fetcher.dataset_installer import DatasetInstaller, is_sidecar_dataset
@@ -58,8 +56,7 @@ class StockDataUpdater:
 
         self.pro = None
         if tushare_token:
-            ts.set_token(tushare_token)
-            self.pro = ts.pro_api()
+            self.pro = ts.pro_api(tushare_token)
         self.data_fetcher = DataFetcher(tushare_pro=self.pro, storage=self.storage)
         self.data_processor = DataProcessor()
         self._refresh_limit_context()
@@ -162,16 +159,14 @@ class StockDataUpdater:
         return True
 
     def get_current_stock_codes(self) -> Set[str]:
-        stocks = self.storage.get_instruments()
-        logger.info(f"SQLite 数据库中有 {len(stocks)} 只股票")
-        return stocks
+        return self.storage.get_instruments()
 
     def _get_data_for_date(self, start_date: str, end_date: str) -> pd.DataFrame:
         market_config, _ = self._split_configs()
         if not market_config:
             return pd.DataFrame()
         frames = self.data_fetcher.fetch_market_datasets(
-            market_config, start_date, end_date
+            market_config, start_date, end_date, expected_session=start_date == end_date
         )
         prev_adj = (
             load_prev_adj(self.storage, start_date)
@@ -206,36 +201,21 @@ class StockDataUpdater:
         )
 
     def update_all_stock_by_trade_day(self, trade_date_str: str) -> int:
-        current_stocks = self.get_current_stock_codes()
         result = self._get_data_for_date(trade_date_str, trade_date_str)
         if result.empty:
             return 0
 
-        existing = set(result["symbol"].astype(str).unique())
-        missing = current_stocks - existing
-        if missing:
-            logger.info(f"{trade_date_str} 有 {len(missing)} 只停牌股票，写入空值")
-            missing_rows = pd.DataFrame(
-                [
-                    {
-                        **{
-                            column: np.nan
-                            for column in result.columns
-                            if column not in {"symbol", "date"}
-                        },
-                        "symbol": symbol,
-                        "date": pd.to_datetime(trade_date_str),
-                    }
-                    for symbol in missing
-                ]
-            )
-            result = pd.concat([result, missing_rows], ignore_index=True)
-
-        written = self.storage.upsert_market_data(result)
-        logger.info(f"{trade_date_str} 更新完成，共写入 {written} 行")
-        del result
-        gc.collect()
-        return written
+        if "daily" in self.dataset_config and "close" in self.dataset_config["daily"].get("fields", ()):
+            stocks = ~result["symbol"].str.startswith("index_")
+            active = (int(pd.to_numeric(result.loc[stocks, "close"], errors="coerce").gt(0).sum())
+                      if "close" in result else 0)
+            if not active:
+                raise MarketDayUnavailable(f"{trade_date_str} 清洗后无有效股票日线")
+            prior = getattr(self, "_last_session_count", 0)
+            if prior and active < prior / 2:
+                logger.warning("{} 有效日线从上次写入的 {} 条降至 {} 条，请检查覆盖率", trade_date_str, prior, active)
+            self._last_session_count = active
+        return self.storage.upsert_market_data(result)
 
     def _market_uses_range_window(self) -> bool:
         """按数据源类上的 FetchSlice 决定窗口，不按厂商名分支。"""
@@ -252,7 +232,6 @@ class StockDataUpdater:
         written = self.storage.upsert_market_data(data)
         logger.info(f"{start_date} ~ {end_date} 写入 {written} 行")
         del data
-        gc.collect()
         return written
 
     def _trade_days(self, start: str, end: str) -> list:
@@ -262,20 +241,37 @@ class StockDataUpdater:
         start_iso = f"{digits_s[:4]}-{digits_s[4:6]}-{digits_s[6:8]}"
         end_iso = f"{digits_e[:4]}-{digits_e[4:6]}-{digits_e[6:8]}"
         if self.pro is not None:
-            frame = self.pro.trade_cal(
-                exchange="SSE",
-                start_date=digits_s,
-                end_date=digits_e,
-                is_open="1",
-            )
-            if frame is None:
-                raise RuntimeError(
-                    f"trade_cal 失败，无法覆盖 {start_iso} ~ {end_iso}"
+            # 按不重叠的区间获取完整开闭市状态，留出接口行数上限余量。
+            begin, finish = pd.Timestamp(start_iso), pd.Timestamp(end_iso)
+            days = set()
+            closed = set()
+            while begin <= finish:
+                stop = min(finish, begin + pd.DateOffset(years=10) - pd.Timedelta(days=1))
+                frame = self.pro.trade_cal(
+                    exchange="SSE", start_date=begin.strftime("%Y%m%d"),
+                    end_date=stop.strftime("%Y%m%d"),
                 )
-            if frame.empty:
-                return []
-            col = "cal_date" if "cal_date" in frame.columns else frame.columns[0]
-            days = [pd.Timestamp(str(v)).strftime("%Y-%m-%d") for v in frame[col]]
+                if frame is None or (frame.empty and (stop - begin).days >= 14):
+                    raise RuntimeError(f"trade_cal 未覆盖 {begin.date()} ~ {stop.date()}")
+                if not frame.empty:
+                    dates = pd.to_datetime(frame["cal_date"].astype(str), format="%Y%m%d")
+                    if not dates.between(begin, stop).all():
+                        raise RuntimeError("trade_cal 返回日期超出请求区间")
+                    iso = dates.dt.strftime("%Y-%m-%d")
+                    if "is_open" in frame:
+                        state = pd.to_numeric(frame.is_open, errors="coerce")
+                        if not state.isin([0, 1]).all():
+                            raise RuntimeError("trade_cal 返回无效开闭市状态")
+                        days.update(iso[state.eq(1)])
+                        closed.update(iso[state.eq(0)])
+                    else:
+                        days.update(iso)
+                begin = stop + pd.Timedelta(days=1)
+            if days & closed:
+                raise RuntimeError("trade_cal 开闭市状态冲突")
+            if closed:
+                self.storage.sync_trade_calendar(sorted(days), sorted(closed))
+                return sorted(days)
         else:
             days = [
                 str(d)
@@ -300,21 +296,10 @@ class StockDataUpdater:
         return days
 
     def _missing_trade_days(self, start: str, end: str) -> list:
-        """远端已开市、本地日历没有的交易日（中间空洞，不是 latest 之后的增量）。"""
-        digits_s = "".join(ch for ch in str(start) if ch.isdigit())[:8]
-        digits_e = "".join(ch for ch in str(end) if ch.isdigit())[:8]
-        start_iso = f"{digits_s[:4]}-{digits_s[4:6]}-{digits_s[6:8]}"
-        end_iso = f"{digits_e[:4]}-{digits_e[4:6]}-{digits_e[6:8]}"
-        # _trade_days 会把远端日历写入本地；必须先拍下旧日历，否则空洞会被
-        # 日历回填掩盖，行情本身永远不会补拉。
-        local = set(
-            str(d)
-            for d in self.storage.list_trade_dates(
-                start_date=start_iso, end_date=end_iso
-            )
+        """仅查本地行情，交易日历已在本轮更新。"""
+        return self.storage.missing_market_dates(
+            pd.Timestamp(start).strftime("%Y-%m-%d"), pd.Timestamp(end).strftime("%Y-%m-%d")
         )
-        remote = self._trade_days(start, end)
-        return [day for day in remote if day not in local]
 
     def _write_trade_days(self, days: list) -> bool:
         if not days:
@@ -330,11 +315,11 @@ class StockDataUpdater:
                     for d in days
                 ):
                     logger.info(
-                        "%s ~ %s 日线未就绪，跳过（不视为失败）", start_ymd, end_ymd
+                        "{} ~ {} 日线未就绪，跳过（不视为失败）", start_ymd, end_ymd
                     )
                     return True
                 logger.error(
-                    "%s ~ %s 有 %s 个交易日但写入 0 行", start_ymd, end_ymd, len(days)
+                    "{} ~ {} 有 {} 个交易日但写入 0 行", start_ymd, end_ymd, len(days)
                 )
                 return False
             return True
@@ -342,16 +327,22 @@ class StockDataUpdater:
         skipped_unready = []
         for trade_date in tqdm(days, desc="行情写入"):
             ymd = str(trade_date).replace("-", "")
-            if self.update_all_stock_by_trade_day(ymd) <= 0:
+            try:
+                written = self.update_all_stock_by_trade_day(ymd)
+            except MarketDayUnavailable as exc:
+                logger.error("{}", exc)
+                failed.append(trade_date)
+                continue
+            if written <= 0:
                 if ymd >= today:
                     skipped_unready.append(trade_date)
-                    logger.info("%s 日线未就绪，跳过（不视为失败）", ymd)
+                    logger.info("{} 日线未就绪，跳过（不视为失败）", ymd)
                 else:
                     failed.append(trade_date)
         if skipped_unready:
-            logger.info("未就绪交易日已跳过: %s", skipped_unready)
+            logger.info("未就绪交易日已跳过: {}", skipped_unready)
         if failed:
-            logger.error("预期交易日写入 0 行: %s", failed)
+            logger.error("以下交易日写入失败: {}", failed)
             return False
         return True
 
@@ -379,35 +370,30 @@ class StockDataUpdater:
 
     def update_market_data(self, end_date: Optional[str] = None, start_date: Optional[str] = None):
         end_date = end_date or datetime.date.today().strftime("%Y%m%d")
-        try:
-            self.refresh_forward_calendar(from_date=end_date)
-        except Exception:
-            logger.exception("前瞻交易日历刷新失败")
         latest = self.storage.get_latest_market_date()
-        if latest is None:
-            logger.info("SQLite 数据库为空，将执行完整重建")
-            if start_date:
-                self.first_date_str = "".join(ch for ch in str(start_date) if ch.isdigit())[:8]
-            return self.rebuild_market_data(end_date)
-
-        start = pd.Timestamp(latest) + pd.Timedelta(days=1)
-        if start_date:
-            start = max(start, pd.Timestamp(start_date))
-        forward: list = []
-        if start <= pd.Timestamp(end_date):
-            forward = self._trade_days(start.strftime("%Y%m%d"), end_date)
-
-        cal_start, _cal_end = self.storage.get_calendar_range()
-        hole_start = pd.Timestamp(cal_start or latest)
-        if start_date:
-            hole_start = max(hole_start, pd.Timestamp(start_date))
-        holes = self._missing_trade_days(
-            hole_start.strftime("%Y%m%d"),
-            pd.Timestamp(latest).strftime("%Y%m%d"),
-        )
-        if holes:
-            logger.warning("本地日历缺交易日，将回填: %s", holes)
-        days = sorted(set(forward) | set(holes))
+        cal_start, _ = self.storage.get_calendar_range()
+        begin = pd.Timestamp(start_date or (cal_start if latest else None) or self.first_date_str)
+        end = pd.Timestamp(end_date)
+        if begin > end:
+            return True
+        if self.pro is None:
+            try:
+                self.refresh_forward_calendar(from_date=end_date)
+            except Exception:
+                logger.exception("前瞻交易日历刷新失败")
+            calendar_end = end_date
+        else:
+            # 历史、增量、前瞻走同一轮，空洞查询不再访问网络。
+            _, calendar_end = forward_window(end_date, FORWARD_DAYS)
+        self._trade_days(begin.strftime("%Y%m%d"), calendar_end)
+        start_iso, end_iso = begin.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
+        self.data_processor.calendar = self.storage.list_trade_dates(end_date=end_iso)
+        days = [day for day in self.data_processor.calendar if day >= start_iso]
+        if latest:
+            holes = self._missing_trade_days(start_iso, min(latest, end_iso))
+            if holes:
+                logger.warning("本地行情缺交易日，将回填: {}", holes)
+            days = sorted(set(holes) | {d for d in days if d > latest})
         if not days:
             logger.info("没有需要写入的交易日，跳过增量")
             return True

@@ -4,6 +4,7 @@ import { useRoute, useRouter, RouterLink } from "vue-router";
 import ChartGallery from "../components/charts/ChartGallery.vue";
 import { fetchDatasetCoverage, fetchFactorDetail, fetchFactorSeriesBundle, fetchFactorTable } from "../api.js";
 import { fmt } from "../format.js";
+import { presentShape } from "../factorShape.js";
 import { useRunWorkspace } from "../runWorkspace.js";
 
 const route = useRoute();
@@ -23,7 +24,7 @@ const DIM_ORDER = ["预测力", "有效期", "暴露度", "风格暴露", "风�
 
 const cards = computed(() => {
   const s = summary.value || {};
-  return [
+  const plain = [
     ["RankIC", s.rank_ic_mean],
     ["RankIC IR", s.rank_ic_ir],
     ["RankIC_20", s.rank_ic_20_mean],
@@ -31,9 +32,21 @@ const cards = computed(() => {
     ["Pearson IC", s.ic_mean],
     ["覆盖率", s.coverage_rate_mean],
     ["分层价差", s.quantile_spread_mean],
+    ["高分组贡献", s.long_contribution],
+    ["形态有效日", s.shape_days],
     ["一致性", s.long_short_term_consistency_mean],
     ["加权 PnL", s.weighted_pnl_mean],
-  ].filter(([, value]) => value != null && value !== "");
+  ]
+    .filter(([, value]) => value != null && value !== "")
+    .map(([label, value]) => ({ label, value }));
+  for (const [label, value, kind] of [
+    ["秩单调性", s.mono_score, "mono"],
+    ["多头贡献", s.directional_long_contribution, "asym"],
+  ]) {
+    if (value == null || value === "") continue;
+    plain.push({ label, value, ...(presentShape(kind, value) || {}) });
+  }
+  return plain;
 });
 
 const missingCharts = computed(() =>
@@ -186,9 +199,11 @@ watch(runId, load);
     <p v-else-if="loading" class="meta">加载序列…</p>
     <template v-else>
       <div class="kpis">
-        <div v-for="[label, value] in cards" :key="label" class="card">
-          <div class="label">{{ label }}</div>
-          <div class="value">{{ fmt(value) }}</div>
+        <div v-for="card in cards" :key="card.label" class="card">
+          <div class="label">{{ card.label }}</div>
+          <div class="value">{{ fmt(card.value) }}</div>
+          <div v-if="card.verdict" class="verdict" :class="card.tone">{{ card.verdict }}</div>
+          <div v-if="card.rule" class="rule">{{ card.rule }}</div>
         </div>
       </div>
       <section v-if="missingCharts.length" class="missing">
@@ -230,6 +245,11 @@ h1 { margin: 0 0 6px; font-size: clamp(22px, 2.4vw, 28px); }
 }
 .label { color: var(--muted); font-size: 12px; }
 .value { font-size: clamp(18px, 2vw, 26px); font-weight: 600; }
+.verdict { margin-top: 4px; font-size: 13px; }
+.verdict.good { color: #3dd68c; }
+.verdict.warn { color: #e6b35a; }
+.verdict.bad { color: #ff8b80; }
+.rule { max-width: 260px; margin-top: 6px; color: var(--muted); font-size: 11px; line-height: 1.35; }
 .missing { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px 20px; margin: 0 0 16px; }
 .missing h2 { margin: 0 0 8px; font-size: 15px; }
 .missing ul { margin: 0; padding-left: 18px; }

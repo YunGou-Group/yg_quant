@@ -19,7 +19,7 @@ _TAX_RATE = 0.25
 
 
 def signal_frame(panel: pd.DataFrame, industry: Optional[pd.DataFrame]) -> pd.DataFrame:
-    frame = _attach_industry(panel, industry)
+    frame = panel
     if frame.empty:
         return frame
     work = frame.sort_values(["ts_code", "end_date"], kind="mergesort").reset_index(drop=True)
@@ -30,6 +30,12 @@ def signal_frame(panel: pd.DataFrame, industry: Optional[pd.DataFrame]) -> pd.Da
     _fill_surprise(work)
     _fill_scores(work)
     _fill_duration(work)
+    if "_emit" in work:
+        work = work.loc[work["_emit"]].copy()
+        work["ts_code"] = work.pop("_symbol")
+        work = work.drop(columns="_emit")
+    work = _attach_industry(work, industry).reset_index(drop=True)
+    _peer_signals(work)
     return work
 
 
@@ -213,32 +219,6 @@ def _fill_accruals(frame: pd.DataFrame) -> None:
         ni - ocf.fillna(0) - invcf.fillna(0) - fnc.fillna(0) + issue - repurchase - dvd,
         column(frame, "at_l1"),
     ).where(cf_ok & ni.notna())
-    frame["abnormal_accruals"] = _abnormal(frame)
-
-
-def _abnormal(frame: pd.DataFrame) -> pd.Series:
-    avg = _avg_at(frame)
-    y = safe_div(column(frame, "ni_ttm") - column(frame, "ocf_ttm"), avg)
-    lag_at = column(frame, "at_l1")
-    x1 = safe_div(pd.Series(1.0, index=frame.index), lag_at)
-    x2 = safe_div(column(frame, "rev_ttm") - column(frame, "rev_ttm_l1"), lag_at)
-    x3 = safe_div(column(frame, "ppe"), lag_at)
-    out = pd.Series(np.nan, index=frame.index, dtype=np.float64)
-    design = pd.DataFrame({"y": y, "x1": x1, "x2": x2, "x3": x3, "g": frame["industry"], "year": frame["year"]})
-    for (_, _), part in design.groupby(["g", "year"], sort=False):
-        mask = part[["y", "x1", "x2", "x3"]].notna().all(axis=1)
-        if int(mask.sum()) < 8:
-            continue
-        yy = part.loc[mask, "y"].to_numpy(dtype=np.float64)
-        xx = np.column_stack(
-            [
-                np.ones(int(mask.sum())),
-                part.loc[mask, ["x1", "x2", "x3"]].to_numpy(dtype=np.float64),
-            ]
-        )
-        beta, *_ = np.linalg.lstsq(xx, yy, rcond=None)
-        out.loc[part.index[mask.to_numpy()]] = yy - xx @ beta
-    return out
 
 
 def _fill_financing(frame: pd.DataFrame) -> None:
@@ -307,7 +287,6 @@ def _fill_profit(frame: pd.DataFrame) -> None:
     frame["ch_asset_turnover"] = finite(turn - turn_l1)
     frame["gr_sale_to_gr_inv"] = _growth_gap(frame, "rev_ttm", "inv")
     frame["gr_sale_to_gr_overhead"] = _growth_gap(frame, "rev_ttm", "xsga_ttm")
-    frame["mean_rank_rev_growth"] = _mean_rank(frame)
     tax = column(frame, "tax_ttm")
     ni = column(frame, "ni_ttm")
     ratio = safe_div(tax, _TAX_RATE * ni)
@@ -317,7 +296,6 @@ def _fill_profit(frame: pd.DataFrame) -> None:
         column(frame, "tax_q") - column(frame, "tax_q_l4"),
         column(frame, "at_l1"),
     )
-    frame["herf"] = _herf(frame)
 
 
 def _growth_gap(frame: pd.DataFrame, left: str, right: str) -> pd.Series:
@@ -333,50 +311,6 @@ def _growth_gap(frame: pd.DataFrame, left: str, right: str) -> pd.Series:
     if left.endswith("_ttm") or right.endswith("_ttm"):
         return finite(growth(left) - growth(right))
     return finite(growth(left) - growth(right))
-
-
-def _mean_rank(frame: pd.DataFrame) -> pd.Series:
-    out = pd.Series(np.nan, index=frame.index, dtype=np.float64)
-    annual = frame["annual"].fillna(False)
-    if not annual.any():
-        return out
-    part = frame.loc[annual, ["ts_code", "end_date", "year", "rev_ttm", "rev_ttm_l1"]].copy()
-    part["g"] = safe_div(column(part, "rev_ttm"), column(part, "rev_ttm_l1")) - 1.0
-    part["rk"] = part.groupby("year")["g"].rank(pct=True)
-    part = part.sort_values(["ts_code", "end_date"], kind="mergesort")
-    weights = (5, 4, 3, 2, 1)
-    num = pd.Series(0.0, index=part.index)
-    den = pd.Series(0.0, index=part.index)
-    rank = part.groupby("ts_code", sort=False)["rk"]
-    for lag, weight in enumerate(weights, start=1):
-        shifted = rank.shift(lag)
-        num = num + shifted.fillna(0) * weight
-        den = den + shifted.notna() * weight
-    score = safe_div(num, den).where(den.eq(15))
-    out.loc[score.index] = score
-    return out
-
-
-def _herf(frame: pd.DataFrame) -> pd.Series:
-    out = pd.Series(np.nan, index=frame.index, dtype=np.float64)
-    annual = frame["annual"].fillna(False) & frame["industry"].ne("ALL")
-    sales = column(frame, "rev_ttm").where(annual & column(frame, "rev_ttm").gt(0))
-    if not sales.notna().any():
-        return out
-    grouped = pd.DataFrame(
-        {"industry": frame["industry"], "year": frame["year"], "sales": sales}
-    )
-    total = grouped.groupby(["industry", "year"])["sales"].transform("sum")
-    share = safe_div(grouped["sales"], total)
-    hhi = share.pow(2).groupby([grouped["industry"], grouped["year"]]).sum()
-    table = hhi.rename("hhi").reset_index().sort_values(["industry", "year"])
-    table["hhi3"] = table.groupby("industry")["hhi"].transform(
-        lambda series: series.rolling(3, min_periods=1).mean()
-    )
-    lookup = table.set_index(["industry", "year"])["hhi3"]
-    keys = pd.MultiIndex.from_arrays([frame["industry"], frame["year"]])
-    filled = pd.Series(lookup.reindex(keys).to_numpy(), index=frame.index)
-    return filled.where(annual & column(frame, "rev_ttm").gt(0))
 
 
 def _fill_surprise(frame: pd.DataFrame) -> None:
@@ -467,28 +401,9 @@ def _fill_scores(frame: pd.DataFrame) -> None:
     score = score.where(annual & ni.notna() & at.notna())
     frame["ps"] = score
 
-    roa_med = _group_median(frame, roa, annual)
-    cfo = safe_div(ocf, at)
-    cfo_med = _group_median(frame, cfo, annual)
-    rd = safe_div(column(frame, "rd_ttm").fillna(0), at)
-    rd_med = _group_median(frame, rd, annual)
-    capex = safe_div(column(frame, "capex_ttm").fillna(0), at)
-    capex_med = _group_median(frame, capex, annual)
-    earn_vol = _annual_std(frame, roa)
-    vol_med = _group_median(frame, earn_vol, annual)
+    frame["_earn_vol"] = _annual_std(frame, roa)
     sale_g = safe_div(column(frame, "rev_ttm"), column(frame, "rev_ttm_l1")) - 1
-    sale_vol = _annual_std(frame, sale_g)
-    sale_med = _group_median(frame, sale_vol, annual)
-    ms = (
-        roa.gt(roa_med).astype(float)
-        + cfo.gt(cfo_med).astype(float)
-        + ocf.gt(ni).astype(float)
-        + earn_vol.lt(vol_med).astype(float)
-        + sale_vol.lt(sale_med).astype(float)
-        + rd.gt(rd_med).astype(float)
-        + capex.gt(capex_med).astype(float)
-    )
-    frame["ms_score"] = ms.where(annual & roa.notna() & cfo.notna())
+    frame["_sale_vol"] = _annual_std(frame, sale_g)
     liab = column(frame, "liab")
     oscore = (
         -1.32
@@ -509,20 +424,91 @@ def _fill_scores(frame: pd.DataFrame) -> None:
     frame["oscore"] = finite(oscore).where(at.notna() & liab.notna() & ni.notna())
 
 
-def _group_median(frame: pd.DataFrame, values: pd.Series, mask: pd.Series) -> pd.Series:
-    out = pd.Series(np.nan, index=frame.index, dtype=np.float64)
-    part = pd.DataFrame(
-        {
-            "industry": frame.loc[mask, "industry"],
-            "year": frame.loc[mask, "year"],
-            "v": values.loc[mask],
-        }
-    )
-    if part.empty:
-        return out
-    med = part.groupby(["industry", "year"])["v"].transform("median")
-    out.loc[part.index] = med.to_numpy()
-    return out
+def _peer_signals(frame):
+    """Score each disclosure against the latest visible peers of that period.
+
+    Same-day disclosures enter together. A peer publishing later cannot change
+    an existing score. Revisions replace the earlier observation in the pool.
+    """
+    from collections import defaultdict
+
+    at = column(frame, "at")
+    lag_at = column(frame, "at_l1")
+    rev = column(frame, "rev_ttm")
+    prev = column(frame, "rev_ttm_l1")
+    ni, ocf = column(frame, "ni_ttm"), column(frame, "ocf_ttm")
+    design = np.column_stack([
+        safe_div(ni - ocf, _avg_at(frame)), safe_div(pd.Series(1., index=frame.index), lag_at),
+        safe_div(rev - prev, lag_at), safe_div(column(frame, "ppe"), lag_at),
+    ])
+    ms = np.column_stack([
+        safe_div(ni, at), safe_div(ocf, at), safe_div(column(frame, "rd_ttm").fillna(0), at),
+        safe_div(column(frame, "capex_ttm").fillna(0), at), -frame.pop("_earn_vol"), -frame.pop("_sale_vol"),
+    ])
+    cash_profit = (ocf > ni).to_numpy()
+    growth = (safe_div(rev, prev) - 1.).to_numpy()
+    sales = rev.to_numpy()
+    codes = frame.ts_code.to_numpy()
+    periods = frame.end_date.dt.strftime("%Y%m%d").astype(int).to_numpy()
+    groups = frame.industry.to_numpy()
+    abnormal, herf, ranks, score = np.full((4, len(frame)), np.nan)
+    peers, year_growth = defaultdict(dict), defaultdict(dict)
+    ranked, concentration, industries = {}, {}, {}
+    ordered = frame.sort_values("ann_date", kind="stable")
+    for _, daily in ordered.groupby("ann_date", sort=False):
+        batches = defaultdict(list)
+        updated = set()
+        for i in daily.index:
+            code, period, group = codes[i], periods[i], groups[i]
+            old = industries.get((code, period))
+            if old is not None and old != group:
+                peers[old, period].pop(code, None)
+                batches.setdefault((old, period), [])  # update the former industry as well
+            industries[code, period] = group
+            peers[group, period][code] = i
+            batches[group, period].append(i)
+            if period % 10000 == 1231:
+                year_growth[period][code] = growth[i]
+                updated.add(period)
+        for period in updated:
+            g = pd.Series(year_growth[period])
+            ranked[period] = g.rank(pct=True).to_dict()
+        for (group, period), batch in sorted(batches.items(), key=lambda item: item[0][1]):
+            idx = np.fromiter(peers[group, period].values(), dtype=int)
+            new = np.asarray(batch, dtype=int)
+            valid = np.isfinite(design[idx]).all(axis=1)
+            if valid.sum() >= 8 and len(new):
+                yx = design[idx[valid]]
+                x = np.column_stack([np.ones(len(yx)), yx[:, 1:]])
+                beta = np.linalg.lstsq(x, yx[:, 0], rcond=None)[0]
+                abnormal[new] = design[new, 0] - beta[0] - design[new, 1:] @ beta[1:]
+            if period % 10000 != 1231:
+                continue
+            values = sales[idx]
+            values = values[np.isfinite(values) & (values > 0)]
+            if len(values) and group != "ALL":
+                concentration[group, period] = ((values / values.sum()) ** 2).sum()
+            else:
+                concentration.pop((group, period), None)
+            if not len(new):
+                continue
+            past = [concentration[group, p] for p in (period, period - 10000, period - 20000)
+                    if (group, p) in concentration]
+            if past:
+                herf[new[sales[new] > 0]] = np.mean(past)
+            sample = ms[idx]
+            valid_cols = np.isfinite(sample).any(axis=0)
+            med = np.full(ms.shape[1], np.nan)
+            med[valid_cols] = np.nanmedian(sample[:, valid_cols], axis=0)
+            ok = new[np.isfinite(ms[new, :2]).all(axis=1)]
+            score[ok] = (ms[ok] > med).sum(axis=1) + cash_profit[ok]
+            for i in new:
+                ranks[i] = sum((6 - k) * ranked.get(period - k * 10000, {}).get(codes[i], np.nan)
+                               for k in range(1, 6)) / 15.
+    frame["abnormal_accruals"] = abnormal
+    frame["herf"] = herf
+    frame["mean_rank_rev_growth"] = ranks
+    frame["ms_score"] = score
 
 
 def _annual_std(frame: pd.DataFrame, values: pd.Series) -> pd.Series:

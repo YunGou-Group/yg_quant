@@ -26,34 +26,40 @@ class FactorBatchLoader:
         ]
 
     def load_cube(self, chunk: Sequence[str]) -> np.ndarray:
-        """把一批因子对齐到共享的 (日期, 股票) 轴上。"""
-        dates = self.store.dates
-        symbols = self.store.symbols
-        date_index = pd.Index(dates)
-        symbol_index = pd.Index(symbols)
-        chunk = list(chunk)
-        panels = self.loader.load_many(
-            chunk,
-            start_date=dates[0],
-            end_date=dates[-1],
-            symbols=symbols,
-        )
-        cube = np.full(
-            (len(dates), len(symbols), len(chunk)), np.nan, dtype=np.float32
-        )
-        for j, name in enumerate(chunk):
-            panel = panels.get(name)
-            if panel is None or panel.empty:
-                continue
-            if not isinstance(panel.index, pd.Index) or panel.index.dtype != object:
-                panel = panel.copy()
-                panel.index = pd.to_datetime(panel.index).strftime("%Y-%m-%d")
-            if list(panel.columns[:1]) and str(panel.columns[0]) != str(symbols[0]):
-                panel = panel.copy()
-                panel.columns = [str(c) for c in panel.columns]
-            aligned = panel.reindex(index=date_index, columns=symbol_index)
-            cube[:, :, j] = aligned.to_numpy(dtype=np.float32, copy=False)
+        cube = np.empty((len(self.store.dates), len(self.store.symbols), len(chunk)), np.float32)
+        self.fill_cube(chunk, cube)
         return cube
+
+    def fill_cube(self, chunk: Sequence[str], cube: np.ndarray) -> None:
+        """Write directly into the caller's private or shared buffer."""
+        dates, symbols = self.store.dates, self.store.symbols
+        if cube.shape != (len(dates), len(symbols), len(chunk)):
+            raise ValueError("因子立方和目标轴不一致")
+        date_index, symbol_index = pd.Index(dates), pd.Index(symbols)
+        for offset in range(0, len(chunk), self.read_width):
+            names = chunk[offset:offset + self.read_width]
+            panels = self.loader.load_many(
+                names, start_date=dates[0], end_date=dates[-1], symbols=symbols
+            )
+            for j, name in enumerate(names, offset):
+                panel = panels.get(name)
+                if panel is None or panel.empty:
+                    cube[:, :, j] = np.nan
+                    continue
+                if not (panel.index.equals(date_index) and panel.columns.equals(symbol_index)):
+                    panel = panel.copy(deep=False)
+                    if not panel.index.equals(date_index):
+                        panel.index = pd.to_datetime(panel.index).strftime("%Y-%m-%d")
+                    panel.columns = panel.columns.map(str)
+                    panel = panel.reindex(index=date_index, columns=symbol_index)
+                cube[:, :, j] = panel.to_numpy(dtype=np.float32, copy=False)
+            del panels, panel
+
+    @property
+    def read_width(self):
+        # Retain vectorized I/O for short windows. Bound the staging buffer on long runs.
+        panel_bytes = len(self.store.dates) * len(self.store.symbols) * 4
+        return max(1, min(self.batch_size, (96 << 20) // max(1, panel_bytes)))
 
     def iter_batches(
         self, names: Sequence[str]

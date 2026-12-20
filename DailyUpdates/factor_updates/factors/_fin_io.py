@@ -13,6 +13,8 @@ from typing import Dict, Optional
 
 import pandas as pd
 
+from DailyUpdates.factor_updates.cache import register_cleanup
+
 from yg_quant_repo import default_db_path
 
 _LOCK = threading.RLock()
@@ -57,6 +59,7 @@ def read_financial_statement_raw(table: str) -> pd.DataFrame:
         return frame
 
 
+@register_cleanup
 def clear_financial_io_cache() -> None:
     global _DB_KEY, _INDICATOR
     with _LOCK:

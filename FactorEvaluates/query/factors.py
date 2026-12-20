@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
-from ..batch.batch_result_writer import read_table
+from ..batch.batch_result_writer import read_table, read_daily_column
 from .datasets import run_dir
 
 _METRIC_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
@@ -61,7 +61,7 @@ def factor_series(
     daily = run_dir(run_id) / "daily"
     path = daily / f"{metric}.parquet"
     try:
-        frame = pd.read_parquet(path, columns=[factor_name])
+        frame = read_daily_column(path, factor_name)
     except (ValueError, KeyError, OSError) as exc:
         raise FileNotFoundError(f"{metric} 没有因子 {factor_name}") from exc
     series = pd.to_numeric(frame[factor_name], errors="coerce")

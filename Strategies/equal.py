@@ -17,7 +17,7 @@ from StrategyEngine.allocators import Allocator, EqualWeight
 from StrategyEngine.context import DayContext
 from StrategyEngine.holdings import TargetHoldings
 from StrategyEngine.strategy import Strategy, cli_field, n_field, rebalance_field
-from Strategies._factor_combo import FactorLeg, equal_weight_scores, parse_factor_list
+from Strategies._factor_combo import FactorLeg, equal_weight_scores, parse_factor_list, top_indices
 from Strategies.rebalance_schedule import RebalanceGate, RebalanceSpec, parse_rebalance, spec_from_cli
 
 DEFAULT_N = 50
@@ -49,7 +49,7 @@ class EqualWeightTopK(Strategy):
     @classmethod
     def panel_kwargs(cls, args) -> dict:
         legs = parse_factor_list(args.factor)
-        return {"factors": [name for name, _sign in legs]}
+        return {"compact": True, "factors": [name for name, _sign in legs]}
 
     @classmethod
     def warmup(cls, args) -> int:
@@ -100,15 +100,9 @@ class EqualWeightTopK(Strategy):
         signs = [sign for _, sign in self.legs]
         values = equal_weight_scores(panels, signs, uni)
         tradable = uni & np.isfinite(values)
-        ranked = np.where(tradable, values, -np.inf)
-        k = int(min(self.n, int(tradable.sum())))
-        if k <= 0:
-            weights = np.zeros(len(ctx.symbols))
-            return self._gate.remember(
-                TargetHoldings.from_array(ctx.asof, ctx.execute_on, ctx.symbols, weights)
-            )
-        pick = np.argpartition(ranked, -k)[-k:]
-        pick = pick[tradable[pick]]
+        pick = top_indices(values, tradable, self.n)
+        if not pick.size:
+            return self._gate.missing(ctx)
         weights = self.allocator.size(ctx, pick)
         return self._gate.remember(
             TargetHoldings.from_array(ctx.asof, ctx.execute_on, ctx.symbols, weights)

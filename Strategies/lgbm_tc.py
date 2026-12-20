@@ -17,11 +17,14 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from DataStore.returns import training_window, price_return
+
 from StrategyEngine.allocators import Allocator, EqualWeight
 from StrategyEngine.context import DayContext
 from StrategyEngine.holdings import TargetHoldings
 from StrategyEngine.strategy import cli_field, n_field, rebalance_field
 from Strategies._factor_combo import FactorLeg, cross_section_z, equal_weight_scores, parse_factor_list
+from Strategies._rank_sampling import RankOptions
 from Strategies.lgbm import (
     DEFAULT_BLEND,
     DEFAULT_HORIZON,
@@ -78,9 +81,7 @@ def estimate_ic_sigma(
         j = i + int(horizon)
         c0 = close[i]
         c1 = close[j]
-        with np.errstate(invalid="ignore", divide="ignore"):
-            y = c1 / c0 - 1.0
-        y = np.where(np.isfinite(c0) & (c0 > 0) & np.isfinite(c1) & (c1 > 0), y, np.nan)
+        y = price_return(c0, c1)
         uni = mask[i]
         day_panels = [np.asarray(panel[i], dtype=np.float64) for panel in factor_hist]
         eq = equal_weight_scores(day_panels, signs, uni)
@@ -214,6 +215,7 @@ class LgbmTcTopK(LgbmWeightedTopK):
             refit=refit,
             blend=blend,
             smooth=smooth,
+            rank_options=RankOptions.from_args(args),
             tc=tc,
             hurdle=hurdle,
             min_hold=min_hold,
@@ -229,6 +231,7 @@ class LgbmTcTopK(LgbmWeightedTopK):
             cli_field("lookback", "LGBM回看天数", "int", default=DEFAULT_LOOKBACK),
             cli_field("horizon", "LGBM持有期，亦为μ的期限", "int", default=DEFAULT_HORIZON),
             cli_field("refit", "同一模型沿用交易日数", "int", default=DEFAULT_REFIT),
+            *RankOptions.fields(),
             cli_field("blend", "树分权重", "float", default=DEFAULT_BLEND),
             cli_field("smooth", "上期分数平滑", "float", default=DEFAULT_SMOOTH),
             cli_field("tc", "双边费率，乘在单边换手上", "float", default=DEFAULT_TC),
@@ -272,6 +275,7 @@ class LgbmTcTopK(LgbmWeightedTopK):
         hurdle: float = DEFAULT_HURDLE,
         min_hold: int = DEFAULT_MIN_HOLD,
         max_hold: int = DEFAULT_MAX_HOLD,
+        rank_options: RankOptions = RankOptions(),
     ):
         super().__init__(
             factors,
@@ -282,6 +286,7 @@ class LgbmTcTopK(LgbmWeightedTopK):
             horizon=horizon,
             refit=refit,
             min_rows=min_rows,
+            rank_options=rank_options,
             blend=blend,
             smooth=smooth,
         )
@@ -297,15 +302,14 @@ class LgbmTcTopK(LgbmWeightedTopK):
     def _refresh_scale(self, ctx: DayContext) -> None:
         if self._scale_t is not None and not self._need_refit(ctx._t) and self._scale_t == self._fitted_t:
             return
-        need = self.lookback + self.horizon
-        close = ctx.history("close", need)
+        need, entry_prices = training_window(ctx, self.lookback, self.horizon)
         mask = ctx.mask_history(need)
         signs = [sign for _, sign in self.legs]
         factor_hist = [ctx.history(name, need) for name, _ in self.legs]
         self._ic_hat, self._ret_std = estimate_ic_sigma(
             factor_hist,
             signs,
-            close,
+            entry_prices,
             mask,
             lookback=self.lookback,
             horizon=self.horizon,
@@ -339,6 +343,8 @@ class LgbmTcTopK(LgbmWeightedTopK):
             return calendar
 
         values = self._lgbm_score(ctx)
+        if not (ctx.universe() & np.isfinite(values)).any():
+            return self._gate.missing(ctx)
         self._refresh_scale(ctx)
         w_new = self._candidate_weights(ctx, values)
         w_old = self._current_weights(ctx)

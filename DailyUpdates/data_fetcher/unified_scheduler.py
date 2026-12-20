@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from datetime import datetime
@@ -118,11 +119,53 @@ def _missing_market_index_codes(storage, config: Dict) -> List[str]:
     ]
 
 
+def _atomic_json(path: Path, data: Dict) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _config_digest(config: Dict) -> str:
+    clean = json.dumps(_sanitize_config(config), sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(clean.encode("utf-8")).hexdigest()
+
+
 class UnifiedScheduler:
     def __init__(self, db_path: Optional[str] = None):
         self.db_path = Path(db_path or default_db_path()).expanduser().resolve()
         self.storage = SQLiteStorage(str(self.db_path))
         self.config_snapshot_path = self.db_path.parent / "dataset_config.json"
+        self.pending_path = self.db_path.with_suffix(self.db_path.suffix + ".initial.json")
+
+    def resume_initialization(self, config: Dict, start: Optional[str] = None) -> None:
+        """一次性接管旧版中途失败的空库。仅在确认过字段和指数名单后显式调用。"""
+        if self.config_snapshot_path.exists() or self.storage.get_registry():
+            raise ValueError("已有正式配置，不能按首次初始化接管")
+        if self.pending_path.exists():
+            return
+        earliest, _ = self.storage.get_calendar_range()
+        if not earliest or not self.storage.get_latest_market_date():
+            raise ValueError("没有可续传的行情")
+        fields = set(self.storage.get_market_fields())
+        for name, cfg in config.items():
+            if is_sidecar_dataset(cfg):
+                continue
+            if _business_fields(cfg) - fields or _missing_market_index_codes(self.storage, cfg):
+                raise ValueError(f"已有行情与 {name} 字段或指数名单不匹配，拒绝接管")
+        _atomic_json(self.pending_path, {
+            "config": _config_digest(config), "start": start or earliest, "completed": {},
+        })
+
+    def _initial_progress(self, config: Dict, start: str) -> Dict:
+        digest = _config_digest(config)
+        if self.pending_path.is_file():
+            state = json.loads(self.pending_path.read_text(encoding="utf-8"))
+            if state["config"] != digest:
+                raise ValueError("初始化配置发生变化，请先用原配置完成续传")
+            return state
+        state = {"config": digest, "start": start, "completed": {}}
+        _atomic_json(self.pending_path, state)
+        return state
 
     def _load_previous_config(self) -> Dict:
         if not self.config_snapshot_path.exists():
@@ -138,14 +181,15 @@ class UnifiedScheduler:
     def _save_config_snapshot(self, dataset_config: Dict) -> None:
         payload = _sanitize_config(dataset_config)
         self.config_snapshot_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.config_snapshot_path, "w", encoding="utf-8") as fp:
-            json.dump(payload, fp, ensure_ascii=False, indent=2)
+        _atomic_json(self.config_snapshot_path, payload)
         logger.info(f"已保存配置快照: {self.config_snapshot_path}")
 
     def analyze_config(self, dataset_config: Dict) -> Dict:
         """对照上次保存的 dataset_config，拆分新增 / 删减 / 增量更新。"""
         previous = self._load_previous_config()
-        full_rebuild = self.storage.get_latest_market_date() is None
+        full_rebuild = self.storage.get_latest_market_date() is None or (
+            hasattr(self, "pending_path") and self.pending_path.is_file()
+        )
 
         install_dataset_config: Dict = {}
         remove_datasets: Dict = {}
@@ -374,6 +418,13 @@ class UnifiedScheduler:
                 else "20050101"
             )
 
+            progress = None
+            if full_rebuild:
+                progress = self._initial_progress(dataset_config, schedule_start)
+                schedule_start = str(progress["start"]).replace("-", "")
+                if start_date and str(start_date).replace("-", "") != schedule_start:
+                    raise ValueError(f"续传起点已固定为 {schedule_start}，请省略 --start")
+
             def _install_datasets(start_date=None, end_date_arg=None):
                 if not installs:
                     return
@@ -385,14 +436,23 @@ class UnifiedScheduler:
                 )
                 failed = []
                 for name, config in installs.items():
-                    ok = installer.install_new_dataset(
-                        name,
-                        config,
-                        start_date=start_date,
-                        end_date=end_date_arg,
-                    )
+                    last = progress["completed"].get(name) if progress else None
+                    if last and last >= end_date_arg:
+                        result["execution_log"].append(f"续传跳过已完成数据集 {name}")
+                        continue
+                    if last:
+                        ok = installer.dataset_installer.update_sidecar_dataset(
+                            name, config, end_date=end_date_arg
+                        )
+                    else:
+                        ok = installer.install_new_dataset(
+                            name, config, start_date=start_date, end_date=end_date_arg
+                        )
                     if not ok:
                         failed.append(name)
+                    elif progress is not None:
+                        progress["completed"][name] = end_date_arg
+                        _atomic_json(self.pending_path, progress)
                 if failed:
                     raise RuntimeError(f"以下数据集历史回填失败: {failed}")
                 result["install_results"]["global_install"] = {
@@ -412,21 +472,22 @@ class UnifiedScheduler:
                     token,
                 )
                 result["execution_log"].append(
-                    f"空库先行情 UPDATE，数据集: {list(market_updates.keys())}"
+                    f"初始化或续传行情，数据集: {list(market_updates.keys())}"
                 )
                 updater = StockDataUpdater(
                     str(self.db_path), token, dataset_config=market_updates
                 )
-                if not updater.update_all(end_date, start_date=start_date):
-                    raise RuntimeError("空库行情 UPDATE 失败")
+                if not updater.update_all(end_date, start_date=schedule_start):
+                    raise RuntimeError("初始化行情 UPDATE 失败，已保留进度，下次自动补缺")
+
                 result["update_results"]["global_update"] = {"status": "success"}
-                result["execution_log"].append("空库行情重建完成")
+                result["execution_log"].append("初始化行情检查及补缺完成")
                 _install_datasets(schedule_start, end_date)
             else:
                 # 新字段回填也要把上界接到本次调度日，避免扫到前瞻日历。
                 _install_datasets(None, end_date)
 
-            if installs:
+            if installs and not full_rebuild:
                 # INSTALL 已经把维表写入 SQLite；注册表必须马上跟上，
                 # 否则后面 UPDATE 失败会让下一轮把同一数据集再全量拉一遍。
                 self._save_config_snapshot(dataset_config)
@@ -479,6 +540,8 @@ class UnifiedScheduler:
                 if config.get("data_type") == "index_constituent":
                     active_index_codes.update(config.get("index_list") or [])
             self.storage.prune_index_constituents(active_index_codes)
+            if progress is not None:
+                self.pending_path.unlink(missing_ok=True)
             result["execution_log"].append("配置快照与注册表已更新")
 
         except Exception as exc:

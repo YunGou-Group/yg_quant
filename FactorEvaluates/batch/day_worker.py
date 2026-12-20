@@ -11,6 +11,7 @@ import warnings
 import numpy as np
 
 from ..context import BatchEvalContext
+from RiskModel.regression import Design, Fit
 from ..exposure_engine import RAW_STYLE_NAMES
 from ..metric_discoverer import MetricDiscoverer
 from ..matrix_utils import assign_quantiles, rank_cols_ordinal, spearman_corr_matrix
@@ -42,19 +43,31 @@ def evaluate_date_range(
     n_quantiles: int,
     size_col: int,
     need_daily_corr: bool = False,
+    industry_ids=None,
+    market_fits=None,
+    sample=None,
+    should_yield=None,
 ) -> Tuple[np.ndarray, np.ndarray, list]:
     """写入 out[:, t0:t1, :] 与 labels[t0:t1]。返回本批因子相关累加与指标异常。"""
     n_f = cube.shape[2]
     corr_sum = np.zeros((n_f, n_f), dtype=np.float64)
     corr_n = np.zeros((n_f, n_f), dtype=np.float64)
     errors: list = []
+    style_cols = [x_names.index(name) if name in x_names else -1 for name in RAW_STYLE_NAMES]
     need_corr = bool(need_daily_corr) and n_f >= 2
+    if should_yield is not None and should_yield(t0):
+        return corr_sum, corr_n, errors
     need_ranks = any(getattr(m, "name", "") == "factor_autocorr" for m in metrics)
     max_lag = max(AUTOCORR_LAGS) if need_ranks else 0
+    rank_head = 0
     rank_ring = _warmup_rank_ring(cube, mask, t0, max_lag) if need_ranks else None
     with warnings.catch_warnings(), np.errstate(invalid="ignore", divide="ignore"):
         warnings.simplefilter("ignore", RuntimeWarning)
         for t in range(t0, t1):
+            if should_yield is not None and should_yield(t):
+                break
+            if sample is not None:
+                sample()
             ranks_full = _full_day_ranks(cube, mask, t) if need_ranks else None
             row_mask = mask[t]
             n_valid = int(row_mask.sum())
@@ -71,13 +84,24 @@ def evaluate_date_range(
                     min_obs=min_obs,
                 )
                 if x_t is not None:
-                    batch.intermediates["x_t"] = x_t[t, row_mask, :].astype(np.float64, copy=False)
+                    x = x_t[t, row_mask, :].astype(np.float64, copy=False)
+                    if style is None:
+                        batch.barra = x[:, style_cols]
+                        batch.barra[:, np.array(style_cols) < 0] = np.nan
+                        batch.size = batch.barra[:, size_col]
+                    ids = None if industry_ids is None else industry_ids[t, row_mask]
+                    batch.intermediates["x_t"] = Design(x, ids, len(x_names) - x.shape[1])
+                    if market_fits is not None:
+                        row = market_fits[t]
+                        batch.intermediates["market_fit"] = Fit(row[:-3], *map(int, row[-3:]))
                     batch.intermediates["x_names"] = list(x_names)
                 if ranks_full is not None and rank_ring is not None:
                     batch.intermediates["factor_ranks_full"] = ranks_full
                     batch.intermediates["rank_ring"] = rank_ring
-                q_labels = assign_quantiles(f, n_quantiles)
-                batch.intermediates["quantile_labels"] = q_labels
+                    batch.intermediates["rank_head"] = rank_head
+                if labels is not None:
+                    q_labels = assign_quantiles(f, n_quantiles)
+                    batch.intermediates["quantile_labels"] = q_labels
                 if fwd_decay is not None:
                     batch.intermediates["fwd_decay"] = fwd_decay[:, t, row_mask].astype(
                         np.float64, copy=False
@@ -121,7 +145,8 @@ def evaluate_date_range(
                     corr_sum = np.where(finite, corr_sum + corr, corr_sum)
                     corr_n += finite.astype(np.float64)
             if rank_ring is not None and ranks_full is not None:
-                rank_ring = np.concatenate([ranks_full[None], rank_ring[:-1]], axis=0)
+                rank_head = (rank_head - 1) % max_lag
+                rank_ring[rank_head] = ranks_full
     return corr_sum, corr_n, errors
 
 
@@ -136,6 +161,9 @@ def init_worker_panel(spec: Dict[str, Any]) -> None:
     discoverer = MetricDiscoverer()
     ordered = discoverer.resolve(spec["metric_names"], eval_scope="single")
     _STATE["metrics"] = [m for m in ordered if m.has_matrix()]
+    # The outer process pool owns parallelism. Avoid oversized BLAS teams per worker.
+    from threadpoolctl import threadpool_limits
+    _STATE["blas_limit"] = threadpool_limits(limits=1, user_api="blas")
     _STATE["base_spec"] = spec
 
 
@@ -159,6 +187,16 @@ def _evaluate_with_views(
     t1: int,
 ) -> Dict[str, Any]:
     metrics = _STATE.get("metrics") or []
+    pause = _STATE["base_spec"].get("pause")
+    stop = t1
+
+    def should_yield(t):
+        nonlocal stop
+        if pause is not None and pause.value:
+            stop = t
+            return True
+        return False
+
     corr_sum, corr_n, errors = evaluate_date_range(
         cube=views["cube"],
         mask=views["mask"],
@@ -169,6 +207,8 @@ def _evaluate_with_views(
         style=views.get("style") if spec.get("has_style") else None,
         x_t=views.get("x_t") if spec.get("has_xt") else None,
         x_names=spec.get("x_names") or (),
+        industry_ids=views.get("industry_ids"),
+        market_fits=views.get("market_fits"),
         out=views["out"],
         labels=views.get("labels") if spec.get("has_labels") else None,
         key_index=spec["key_index"],
@@ -180,10 +220,12 @@ def _evaluate_with_views(
         n_quantiles=int(spec["n_quantiles"]),
         size_col=int(spec.get("size_col", 0)),
         need_daily_corr=bool(spec.get("need_daily_corr")),
+        should_yield=should_yield,
     )
     return {
         "t0": t0,
-        "t1": t1,
+        "t1": stop,
+        "requested_end": t1,
         "corr_sum": corr_sum,
         "corr_n": corr_n,
         "errors": errors,
@@ -229,12 +271,9 @@ def _warmup_rank_ring(
     cube: np.ndarray, mask: np.ndarray, t0: int, max_lag: int
 ) -> np.ndarray:
     n_stocks, n_f = cube.shape[1], cube.shape[2]
-    ring = np.full((max_lag, n_stocks, n_f), np.nan, dtype=np.float64)
-    if max_lag <= 0:
-        return ring
-    start = max(0, t0 - max_lag)
-    hist = [_full_day_ranks(cube, mask, t) for t in range(start, t0)]
-    for lag in range(1, max_lag + 1):
-        if lag <= len(hist):
-            ring[lag - 1] = hist[-lag]
+    # Ordinal ranks are integers. float32 represents all ranks exactly up to 2**24.
+    dtype = np.float32 if n_stocks <= 2**24 else np.float64
+    ring = np.full((max_lag, n_stocks, n_f), np.nan, dtype=dtype)
+    for lag in range(1, min(t0, max_lag) + 1):
+        ring[lag - 1] = _full_day_ranks(cube, mask, t0 - lag)
     return ring
