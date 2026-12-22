@@ -52,6 +52,7 @@ tests/*
 !tests/test_engine_refactor.py
 !tests/test_backtest_optimizations.py
 !tests/test_lgbm.py
+!tests/test_specific.py
 !tests/test_factor_packing.py
 !tests/test_style_attribution.py
 !tests/market_projection/

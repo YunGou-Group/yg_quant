@@ -191,6 +191,7 @@ def args_from_payload(payload: Mapping[str, Any]) -> SimpleNamespace:
             else costs["min_commission"]
         ),
         out=_opt_str(payload.get("out")),
+        specific_report=_bool(payload.get("specific_report")),
         delist_mode=str(payload.get("delist_mode") or "zero"),
         benchmark=benchmark,
         no_benchmark=no_benchmark,
@@ -233,12 +234,18 @@ def build(args, *, dataset: Optional[BacktestDataset] = None):
     except SystemExit as exc:
         raise ValueError(str(exc) or f"{args.strategy} 参数不完整") from exc
     load = dataset.load if dataset is not None else PanelStore.load
+    panel_kwargs = spec.panel_kwargs(args)
+    if getattr(args, "specific_report", False) or getattr(spec, "requires_specific", False):
+        if str(args.benchmark or "").strip().lower() in {"", "none", "off"} or args.no_benchmark:
+            raise ValueError("主动特异收益需要基准及历史成分权重")
+        panel_kwargs["specific_benchmark"] = args.benchmark
+        args.specific_report = True
     store = load(
         start=args.start,
         end=args.end,
         universe=args.universe,
         warmup=_panel_warmup(spec, args, allocator),
-        **spec.panel_kwargs(args),
+        **panel_kwargs,
     )
     return store, strategy, shorten_run_tag(spec.run_tag(args) + suffix)
 
@@ -362,6 +369,9 @@ def run_backtest(
     if result.skips or result.fallbacks:
         _say(echo, f"跳过调仓 {len(result.skips)} 次，模型回退 {len(result.fallbacks)} 次")
     stats = summarize(result, benchmark=bench, risk_free_rate=args.risk_free_rate)
+    if result.specific is not None and len(result.specific) > 1:
+        from .backtest.specific import summarize_specific
+        stats.update(summarize_specific(result.specific))
     equity = _equity_payload(result, bench)
     snapshot = {
         "id": out.stem,
@@ -474,6 +484,7 @@ def _run_params(args) -> dict:
         "tail_confidence": args.tail_confidence,
         "mu_model": args.mu_model,
         "cash": args.cash,
+        "specific_report": getattr(args, "specific_report", False),
         "delist_mode": getattr(args, "delist_mode", "zero"),
         "commission": args.commission,
         "stamp": args.stamp,
@@ -495,6 +506,12 @@ def _equity_payload(result, benchmark) -> Dict[str, Any]:
         "dates": list(result.dates),
         "nav": [x / scale for x in nav] if scale else nav,
     }
+    frame = getattr(result, "specific", None)
+    if frame is not None and len(frame) > 1:
+        gross = frame.specific_gross.fillna(0.).cumsum()
+        cost = frame.specific_cost.fillna(0.).cumsum()
+        payload.update(specific_gross=gross.tolist(), specific_cost=cost.tolist(),
+                       net_specific=(gross-cost).tolist())
     if benchmark is not None and not getattr(benchmark, "empty", True):
         aligned = _aligned_nav(benchmark, result.dates)
         if aligned is not None:

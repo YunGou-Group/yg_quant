@@ -173,7 +173,7 @@ nav {
   font-size: 12px;
 }
 .run-pick select {
-  max-width: 360px;
+  max-width: 520px;
 }
 .body {
   flex: 1;

@@ -16,9 +16,17 @@ export function provideRunWorkspace() {
     () => datasets.value.find((item) => item.run_id === runId.value) || null
   );
 
+  function formatComputedAt(value) {
+    const text = String(value || "").trim();
+    if (!text) return "";
+    return text.replace("T", " ").slice(0, 16);
+  }
+
   function runLabel(item) {
     if (!item) return "";
-    return item.display_label || item.label || item.run_id || "";
+    const base = item.display_label || item.label || item.run_id || "";
+    const when = formatComputedAt(item.computed_at);
+    return when ? `${base} · ${when}` : base;
   }
 
   function runLink(path, extraQuery = {}) {

@@ -29,6 +29,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from Strategies._rank_sampling import RankOptions
+from StrategyEngine.allocators.trade_gate import EconomicGate, buffered_picks
+import trading_costs
 from Strategies._barra_industry import ExposureRows, IndustryHistory
 from RiskModel.regression import Design
 from threadpoolctl import threadpool_limits
@@ -1228,6 +1230,13 @@ class LgbmBarraTopK(Strategy):
         pos_style = bool(getattr(args, "pos_style", False))
         neutral = bool(getattr(args, "neutral", False))
         resid_x = bool(getattr(args, "resid_x", False))
+        retain = int(getattr(args, "retain_rank", None) or 0)
+        hurdle = float(getattr(args, "specific_hurdle", None) or 0)
+        if retain < 0 or not np.isfinite(hurdle) or hurdle < 0:
+            raise ValueError("retain_rank 和 specific_hurdle 须非负")
+        if hurdle:
+            args.specific_report = True
+        rates = {key: getattr(args, key, value) for key, value in trading_costs.default_costs().items()}
         return cls(
             legs,
             n=n,
@@ -1245,7 +1254,8 @@ class LgbmBarraTopK(Strategy):
             harvest=harvest,
             pos_style=pos_style,
             neutral=neutral,
-            resid_x=resid_x,
+            resid_x=resid_x, retain_rank=retain,
+            economic_gate=EconomicGate(horizon, rates, hurdle) if hurdle else None,
         )
 
     @classmethod
@@ -1266,6 +1276,8 @@ class LgbmBarraTopK(Strategy):
             cli_field("harvest", "树外再叠收割的权重，默认0", "float", default=DEFAULT_HARVEST),
             cli_field("pos_style", "只在正风格（x'f̂>0）里按树选", "bool", default=False),
             cli_field("neutral", "树分对X_T回归取残差再排序", "bool", default=False),
+            cli_field("retain_rank", "已有持仓保留至该名次，0 关闭", "int", default=0),
+            cli_field("specific_hurdle", "历史特异预测增益 / 成本门槛，0 关闭", "float", default=0.),
             cli_field("resid_x", "resid时把因子也对X_T残差化", "bool", default=False),
         ]
 
@@ -1330,6 +1342,7 @@ class LgbmBarraTopK(Strategy):
         pos_style: bool = False,
         neutral: bool = False,
         resid_x: bool = False,
+        retain_rank=0, economic_gate=None,
         rank_options: RankOptions = RankOptions(),
     ):
         legs: List[FactorLeg] = []
@@ -1361,6 +1374,8 @@ class LgbmBarraTopK(Strategy):
         self.pos_style = bool(pos_style)
         self.neutral = bool(neutral)
         self.resid_x = bool(resid_x)
+        self.retain_rank = retain_rank
+        self.economic_gate = economic_gate
         self._gate = RebalanceGate(self.rebalance)
         self.last_model: Optional[object] = None
         self._fitted_t: Optional[int] = None
@@ -1443,14 +1458,14 @@ class LgbmBarraTopK(Strategy):
         if book is not None and (self.harvest > 0 or self.pos_style):
             self._last_harvest = np.asarray(book.harvest[t], dtype=np.float64)
             score = _mix_harvest(score, self._last_harvest, today, self.harvest)
-        if self.neutral:
-            xt_today = _active_design(np.asarray(book.xt[t], dtype=np.float64), book.style_k)
-            score = _residualize_score(score, xt_today, today)
         if self._prev_score is not None and self._prev_score.shape == score.shape and self.smooth > 0:
             both = np.isfinite(score) & np.isfinite(self._prev_score)
             mixed = score.copy()
             mixed[both] = (1.0 - self.smooth) * score[both] + self.smooth * self._prev_score[both]
             score = mixed
+        if self.neutral:
+            xt_today = _active_design(np.asarray(book.xt[t], dtype=np.float64), book.style_k)
+            score = _residualize_score(score, xt_today, today)
         self._prev_score = np.asarray(score, dtype=np.float64)
         return score
 
@@ -1467,13 +1482,16 @@ class LgbmBarraTopK(Strategy):
             if hv.shape == values.shape:
                 values = np.where(np.isfinite(hv) & (hv > 0), values, np.nan)
         tradable = ctx.universe() & np.isfinite(values)
-        pick = top_indices(values, tradable, self.n)
+        pick = (buffered_picks(values, tradable, ctx.position, self.n, self.retain_rank)
+                if self.retain_rank > self.n else top_indices(values, tradable, self.n))
         if not pick.size:
             weights = np.zeros(len(ctx.symbols))
             return self._gate.remember(
                 TargetHoldings.from_array(ctx.asof, ctx.execute_on, ctx.symbols, weights)
             )
         weights = self.allocator.size(ctx, pick)
+        if self.economic_gate and not self.economic_gate.accept(ctx, values, weights):
+            return TargetHoldings.hold(ctx, "gain_below_cost")
         return self._gate.remember(
             TargetHoldings.from_array(ctx.asof, ctx.execute_on, ctx.symbols, weights)
         )

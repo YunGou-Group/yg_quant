@@ -141,8 +141,15 @@ class PanelStore:
         adjust: Optional[str] = None,
         asset_class: str = "stock",
         compact: bool = False,
+        specific_benchmark: Optional[str] = None,
     ) -> "PanelStore":
         kind = str(asset_class or "stock").strip().lower()
+        if specific_benchmark:
+            if kind != "stock":
+                raise ValueError("特异收益仅支持股票")
+            from RiskModel.exposure import RAW_STYLE_NAMES
+            factors = list(dict.fromkeys([*(factors or ()), *RAW_STYLE_NAMES]))
+            compact = False  # Risk regression and benchmark need the whole market.
         if kind in {"etf", "fund"}:
             return cls._load_etf(
                 start=start,
@@ -267,6 +274,9 @@ class PanelStore:
             "factors": factor_info, "source_stocks": source_count, "panel_stocks": len(symbols),
             "research_adjust": "hfq", "execution_adjust": "none",
         }
+        if specific_benchmark:
+            from .specific import attach_specific
+            attach_specific(store, market_loader.storage, specific_benchmark)
         return store
 
     @classmethod

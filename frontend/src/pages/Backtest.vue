@@ -36,6 +36,7 @@ const form = reactive({
   tail_confidence: 0.95,
   benchmark: "",
   no_benchmark: false,
+  specific_report: false,
 });
 const strategyParams = reactive({});
 const status = ref("选好策略和区间后点击「开始回测」。全市场回测可能要几分钟。");
@@ -49,7 +50,18 @@ const runNotes = computed(() => {
   if (!run.schema_version) return ["旧版回测缺少每日持仓与公司行为流水，归因可能无法对账。"];
   const notes = [];
   if (run.result_mode === "metrics") notes.push("仅指标快照，未保存归因明细。");
-  if (run.skips?.length) notes.push(`跳过调仓 ${run.skips.length} 次`);
+  if (run.skips?.length) {
+    const labels = {
+      insufficient_or_nonpositive_calibration: "校准不足或预测增益非正",
+      risk_budget_infeasible: "风险约束不可行",
+      insufficient_benchmark_coverage: "基准覆盖不足",
+      insufficient_candidates: "候选股不足",
+      gain_below_cost: "预计增益未覆盖成本",
+    };
+    const counts = new Map();
+    for (const { reason } of run.skips) counts.set(reason, (counts.get(reason) || 0) + 1);
+    for (const [reason, count] of counts) notes.push((labels[reason] || reason) + "，跳过 " + count + " 次");
+  }
   if (run.fallbacks?.length) notes.push(`模型回退 ${run.fallbacks.length} 次`);
   for (const [name, info] of Object.entries(run.source?.factors || {})) {
     if (info.freshness === "stale") notes.push(`${name} 仅处理至 ${info.processed_through}`);
@@ -164,6 +176,16 @@ const traces = computed(() => {
   return lines;
 });
 
+const specificLines = computed(() => {
+  const e = result.value?.equity;
+  if (!e?.net_specific?.length) return [];
+  return [
+    ["specific_gross", "费前特异贡献"],
+    ["net_specific", "费后特异贡献"],
+    ["specific_cost", "交易成本"],
+  ].map(([key, name]) => ({ name, x: e.dates, y: e[key], type: "scatter", mode: "lines" }));
+});
+
 const kpis = computed(() => {
   const m = result.value?.metrics;
   if (!m) return [];
@@ -176,6 +198,14 @@ const kpis = computed(() => {
     { label: "夏普", value: num(m.sharpe) },
     { label: "Calmar", value: num(m.calmar) },
     { label: "日均换手", value: pct(m.turnover_mean) },
+    ...(m.net_specific == null ? [] : [
+      { label: "累计费后特异贡献", value: pct(m.net_specific) },
+      { label: "费后特异 IR", value: num(m.net_specific_ir) },
+      { label: "累计交易成本", value: pct(m.specific_cost) },
+      { label: "平均归因覆盖率", value: pct(m.specific_coverage) },
+      { label: "平均绝对市值偏离", value: num(m.mean_abs_active_style_size) },
+      { label: "日最大行业偏离均值", value: pct(m.mean_abs_max_industry_deviation) },
+    ]),
     { label: benchName ? `超额年化（${benchName}）` : "超额年化", value: pct(m.excess_annualized) },
     {
       label: benchName ? `最大超额回撤（${benchName}）` : "最大超额回撤",
@@ -369,6 +399,7 @@ function body() {
     tc_rate: Number(form.tc_rate),
     tail_confidence: Number(form.tail_confidence),
     no_benchmark: Boolean(form.no_benchmark),
+    specific_report: !form.no_benchmark && Boolean(form.specific_report),
     benchmark: form.no_benchmark ? null : form.benchmark || null,
   };
   for (const field of strategyFields.value) {
@@ -751,6 +782,10 @@ onMounted(async () => {
           <input v-model="form.no_benchmark" type="checkbox" />
           关闭基准
         </label>
+        <label class="check">
+          <input v-model="form.specific_report" type="checkbox" :disabled="form.no_benchmark" />
+          计算费后主动特异贡献（需基准成分）
+        </label>
       </div>
     </details>
 
@@ -764,6 +799,13 @@ onMounted(async () => {
       </div>
     </div>
 
+    <ChartPanel
+      v-if="specificLines.length"
+      title="主动特异贡献与交易成本（逐日累加）"
+      :traces="specificLines"
+      :height="315"
+      :layout="{ yaxis: { tickformat: '.1%' } }"
+    />
     <ChartPanel
       v-if="traces.length"
       title="净值 / 超额（起始=1）"

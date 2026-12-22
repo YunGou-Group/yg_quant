@@ -143,6 +143,7 @@ def main() -> None:
         default=None,
         help="基准指数代码；默认跟股票池走（如 zz1000→中证1000）",
     )
+    parser.add_argument("--specific-report", action="store_true", help="按实际成交记录每日费后主动特异贡献")
     parser.add_argument("--no-benchmark", action="store_true", help="关闭基准对照")
     args = parser.parse_args()
     logging.basicConfig(
@@ -187,6 +188,11 @@ def main() -> None:
         parts.append(f"超额 {_pct(stats['excess_annualized'])}")
     if stats.get("excess_max_drawdown") is not None:
         parts.append(f"超额回撤 {_pct(stats['excess_max_drawdown'])}")
+    if "net_specific" in stats:
+        parts.extend([f"累计费后特异贡献 {_pct(stats['net_specific'])}",
+                      f"累计成本 {_pct(stats['specific_cost'])}",
+                      f"特异IR {_num(stats['net_specific_ir'])}",
+                      f"平均覆盖率 {_pct(stats['specific_coverage'])}"])
     print("  ".join(parts))
 
 

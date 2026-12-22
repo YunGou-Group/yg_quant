@@ -45,6 +45,9 @@ class BacktestDataset:
             if params.get(name) is not None:
                 params[name] = tuple(params[name])
         factors = params.get("factors")
+        if params.get("specific_benchmark"):
+            from RiskModel.exposure import RAW_STYLE_NAMES
+            factors = set(factors or ()).union(RAW_STYLE_NAMES)
         key = (params, _version(factors))
         if key == self._key:
             return self._panel

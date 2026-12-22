@@ -44,14 +44,16 @@ class EngineResult:
     trade_rows: Optional[List[dict]] = None
     skips: List[dict] = field(default_factory=list)
     fallbacks: List[dict] = field(default_factory=list)
+    specific: Optional[pd.DataFrame] = None
     # Compatibility for older reports.
     forced_fills: List[FillReport] = field(default_factory=list)
 
     def equity(self) -> pd.DataFrame:
-        return pd.DataFrame(
+        frame = pd.DataFrame(
             {"nav": self.nav, "open_nav": self.open_nav, "cash": self.cash, "turnover": self.turnover},
             index=self.dates,
         )
+        return frame if self.specific is None else frame.join(self.specific)
 
 
 class Engine:
@@ -101,10 +103,16 @@ class Engine:
         up, down = market.get("up_limit"), market.get("down_limit")
         view = VisiblePanel(self.panel)
         pending = last_w = None
+        record_specific = "risk_benchmark" in market
+        if record_specific:
+            from .specific import contribution
+            daily_specific = [{}]
         for k, t in enumerate(range(t0, n_dates)):
             day = self.panel.dates[t]
             if k % 40 == 0 or k + 1 == n_run:
                 _LOG.info("回测 %s/%s  %s", k + 1, n_run, day)
+            report = None
+            old_fee = book.delist_fees
             expired = book.before_open(day, t, self.panel.dividends.get(day), self.executor)
             px = np.where(expired, np.nan, opens[t])
             if pending is not None:
@@ -114,6 +122,9 @@ class Engine:
                     fills[k] = report
                 if report.nav_before > 0:
                     turnover[k] = report.traded_notional / report.nav_before
+            if record_specific and k:
+                daily_specific.append(contribution(market, t, pos, navs[k-1], report,
+                                                   book.delist_fees - old_fee))
             open_nav[k], _ = book.mark_to_market(px, opening=True)
             value, pos = book.mark_to_market(closes[t])
             navs[k], cashes[k] = value, book.cash
@@ -144,7 +155,8 @@ class Engine:
             pending = target
 
         positions, events = book.frames()
-        return EngineResult(dates=list(self.panel.dates[t0:]), nav=navs, cash=cashes,
+        specific = pd.DataFrame(daily_specific, index=self.panel.dates[t0:]) if record_specific else None
+        return EngineResult(dates=list(self.panel.dates[t0:]), specific=specific, nav=navs, cash=cashes,
                             weights=weights, turnover=turnover, targets=targets, fills=fills,
                             open_nav=open_nav, positions=positions, events=events, skips=skips, fallbacks=fallbacks,
                             delist_fees=book.delist_fees, trade_rows=book.trades, trade_fees=book.trade_fees)

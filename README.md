@@ -232,6 +232,8 @@ python -m tools.combo_screen --start 2016-01-01 --end 2023-12-29 --horizon 5 --e
 
 ## 策略回测
 
+[费后主动特异收益研究](docs/specific-research.md) 介绍 `--specific-report`、单因子筛选、持仓缓冲、换仓成本门槛和三种风险约束策略。
+
 信号在收盘 T 可得，目标仓位 T+1 开盘成交。策略只实现 `score(ctx) -> TargetHoldings`。股票按原价成交，收盘净值用于绩效与归因，另存成交后的开盘净值。CLI、Web 和 Python 共用 `run_backtest`。
 
 **升级已有研究库**时，先备份旧因子和评估结果。财报修订、百分比字段和模型标签的口径已经改变。`lgbm`、`lgbm_tc` 与 `lgbm_combo_8` 共享的新默认值为 `blend=1.0`、`smooth=0.8`。已有 `lgbm_combo_8` 历史数据也需重建。请在后复权口径下运行 `python -m DailyUpdates.factor_updates.factor_updater --rebuild` 并重新评估。增量更新不会修正已经写出的历史值。原始库若只保留最终修订版，重建也无法还原缺失的历史公告。

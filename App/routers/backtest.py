@@ -48,6 +48,7 @@ class BacktestRequest(BaseModel):
     min_commission: Optional[float] = None
     benchmark: Optional[str] = None
     no_benchmark: bool = False
+    specific_report: bool = False
     save: bool = True
 
 

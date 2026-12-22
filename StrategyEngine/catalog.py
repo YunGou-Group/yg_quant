@@ -52,6 +52,7 @@ ENGINE_ARG_KEYS = frozenset(
         "out",
         "benchmark",
         "no_benchmark",
+        "specific_report",
     }
 )
 
